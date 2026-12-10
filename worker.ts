@@ -400,6 +400,7 @@ export default {
             {
               code: err.code,
               error: err.message,
+              resetAt: err.resetAt ?? null,
               oauthConfigured,
             },
             err.status,

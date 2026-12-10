@@ -45,8 +45,33 @@ type ViewMode = 'action_by' | 'waiting_for' | 'repos' | 'table';
 type ActionFilter = 'active' | 'implementation' | 'code_review' | 'backlog_blocked' | 'all';
 type SortMode = 'oldest_waiting' | 'recent_updated' | 'repo';
 
-const AUTO_SYNC_SECONDS = 30;
+const AUTO_SYNC_SECONDS = 60;
+const SNAPSHOT_STORAGE_KEY = 'riton-last-project-snapshot-v1';
 const BASE_TITLE = 'Riton Hackathon ID 2026 — وضعیت موارد در انتظار';
+
+function loadCachedSnapshot(): ProjectStatusResponse | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ProjectStatusResponse;
+    if (parsed && Array.isArray(parsed.items) && Array.isArray(parsed.repositories)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSnapshot(snapshot: ProjectStatusResponse): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface PersonRosterEntry {
   person: PersonInfo;
@@ -144,8 +169,10 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [rateLimitResetAt, setRateLimitResetAt] = useState<string | null>(null);
+  const [forceOAuthView, setForceOAuthView] = useState(false);
 
-  // 30-second auto-sync state
+  // 60-second auto-sync state
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [secondsUntilSync, setSecondsUntilSync] = useState(AUTO_SYNC_SECONDS);
 
@@ -297,16 +324,27 @@ export default function App() {
         const payload = (await resp.json()) as ProjectStatusResponse & {
           code?: string;
           error?: string;
+          resetAt?: string | null;
         };
 
         if (!resp.ok) {
-          if (!silent) {
+          if (payload.code === 'RATE_LIMITED' && payload.resetAt) {
+            setRateLimitResetAt(payload.resetAt);
+          }
+          if (!silent || payload.code === 'RATE_LIMITED') {
             setErrorCode(payload.code || 'API_ERROR');
             setErrorMessage(payload.error || 'خطا در دریافت اطلاعات از گیتهاب.');
           }
           if (payload.code === 'NEEDS_AUTH' || payload.code === 'UNAUTHORIZED') {
             setData(null);
             prevItemsRef.current = null;
+          } else if (payload.code === 'RATE_LIMITED') {
+            setData((current) => {
+              if (current) return current;
+              const cached = loadCachedSnapshot();
+              if (cached) prevItemsRef.current = cached.items;
+              return cached;
+            });
           }
           return;
         }
@@ -318,10 +356,13 @@ export default function App() {
           }
         }
         prevItemsRef.current = payload.items;
+        saveCachedSnapshot(payload);
 
         setData(payload);
+        setForceOAuthView(false);
         setErrorCode(null);
         setErrorMessage(null);
+        setRateLimitResetAt(null);
         setSecondsUntilSync(AUTO_SYNC_SECONDS);
 
         setSelectedItem((current) => {
@@ -332,6 +373,12 @@ export default function App() {
         if (!silent) {
           setErrorCode('NETWORK_ERROR');
           setErrorMessage('امکان ارتباط با سرور وجود ندارد. لطفاً دوباره تلاش کنید.');
+          setData((current) => {
+            if (current) return current;
+            const cached = loadCachedSnapshot();
+            if (cached) prevItemsRef.current = cached.items;
+            return cached;
+          });
         }
       } finally {
         inFlightRef.current = false;
@@ -348,14 +395,21 @@ export default function App() {
     loadProjectStatus({ forceRefresh: false, silent: false });
   }, [loadProjectStatus]);
 
-  // 30-second automatic sync timer + visible 1s countdown
+  // 60-second automatic sync timer (uses shared server cache & pauses when tab hidden or rate-limited)
   useEffect(() => {
     if (!autoSyncEnabled || !authStatus?.authenticated) return;
 
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      if (rateLimitResetAt) {
+        const resetMs = new Date(rateLimitResetAt).getTime();
+        if (Number.isFinite(resetMs) && Date.now() < resetMs) {
+          return;
+        }
+      }
       setSecondsUntilSync((prev) => {
         if (prev <= 1) {
-          void loadProjectStatus({ forceRefresh: true, silent: true });
+          void loadProjectStatus({ forceRefresh: false, silent: true });
           return AUTO_SYNC_SECONDS;
         }
         return prev - 1;
@@ -363,7 +417,7 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [autoSyncEnabled, authStatus?.authenticated, loadProjectStatus]);
+  }, [autoSyncEnabled, authStatus?.authenticated, rateLimitResetAt, loadProjectStatus]);
 
   const handleToggleSound = () => {
     unlockNotificationAudio();
@@ -659,7 +713,8 @@ export default function App() {
     );
   };
 
-  const needsAuth = errorCode === 'NEEDS_AUTH' || errorCode === 'UNAUTHORIZED';
+  const needsAuth =
+    forceOAuthView || errorCode === 'NEEDS_AUTH' || errorCode === 'UNAUTHORIZED';
   const backlogBlockedTotal = (data?.summary.backlogCount || 0) + (data?.summary.blockedCount || 0);
   const showOsPromptBar =
     Boolean(data) && browserPermission === 'default' && !osBannerDismissed;
@@ -745,8 +800,14 @@ export default function App() {
           <ConnectGitHubView
             oauthConfigured={Boolean(authStatus?.oauthConfigured)}
             errorMessage={errorCode === 'UNAUTHORIZED' ? errorMessage : null}
-            onConnected={() => loadProjectStatus({ forceRefresh: true, silent: false })}
-            onRetry={() => loadProjectStatus({ forceRefresh: true, silent: false })}
+            onConnected={() => {
+              setForceOAuthView(false);
+              loadProjectStatus({ forceRefresh: true, silent: false });
+            }}
+            onRetry={() => {
+              setForceOAuthView(false);
+              loadProjectStatus({ forceRefresh: true, silent: false });
+            }}
           />
         ) : errorMessage && !data ? (
           <div className="max-w-2xl mx-auto py-16 px-6">
@@ -756,14 +817,30 @@ export default function App() {
                 <h1>خطا در دریافت اطلاعات پروژه</h1>
               </div>
               <p className="text-sm leading-7 text-slate-600 dark:text-slate-400">{errorMessage}</p>
-              <div className="pt-2 flex items-center gap-3">
+              {rateLimitResetAt && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  زمان ریست سهمیه گیتهاب: <span className="font-mono">{formatClockTime(rateLimitResetAt)}</span>
+                </p>
+              )}
+              <div className="pt-2 flex items-center gap-3 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
+                  onClick={() => loadProjectStatus({ forceRefresh: false, silent: false })}
                   className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer"
                 >
                   تلاش مجدد
                 </button>
+                {errorCode === 'RATE_LIMITED' &&
+                  authStatus?.oauthConfigured &&
+                  authStatus.authMode === 'token' && (
+                    <button
+                      type="button"
+                      onClick={() => setForceOAuthView(true)}
+                      className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    >
+                      ورود با حساب گیتهاب خودتان (OAuth)
+                    </button>
+                  )}
                 {authStatus?.authMode === 'oauth' && (
                   <button
                     type="button"
@@ -884,7 +961,7 @@ export default function App() {
                 <div className="px-2 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-slate-700 dark:text-slate-300 font-medium">
-                      بروزرسانی خودکار (۳۰ ثانیه)
+                      بروزرسانی خودکار (۶۰ ثانیه)
                     </div>
                     <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
                       {autoSyncEnabled

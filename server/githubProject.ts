@@ -13,32 +13,49 @@ const GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql';
 const TARGET_PROJECT_TITLE = 'Riton Hackathon ID 2026';
 const DEFAULT_OWNER_LOGIN = 'rp194';
 const HIDDEN_ACCOUNT_LOGIN = DEFAULT_OWNER_LOGIN.toLowerCase();
-const CACHE_TTL_MS = 25_000;
+const CACHE_TTL_MS = 45_000;
+const LOW_QUOTA_CACHE_TTL_MS = 180_000;
+const STALE_FALLBACK_MAX_AGE_MS = 4 * 60 * 60 * 1000;
+const MIN_FORCE_REFRESH_INTERVAL_MS = 10_000;
+const PROJECT_DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 50;
 
 interface CacheEntry {
   data: ProjectStatusResponse;
+  fetchedAtMs: number;
+  expiresAt: number;
+}
+
+interface ProjectCacheEntry {
+  project: RawProjectSummary;
   expiresAt: number;
 }
 
 const globalCache = globalThis as typeof globalThis & {
   __githubProjectCache?: Map<string, CacheEntry>;
+  __githubProjectDiscoveryCache?: Map<string, ProjectCacheEntry>;
+  __githubProjectInFlight?: Map<string, Promise<ProjectStatusResponse>>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
+const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
+const inFlightRequests = (globalCache.__githubProjectInFlight ??= new Map());
 
 export class GitHubProjectError extends Error {
   code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'PROJECT_NOT_FOUND' | 'RATE_LIMITED' | 'API_ERROR';
   status: number;
+  resetAt?: string;
 
   constructor(
     code: GitHubProjectError['code'],
     message: string,
     status = 500,
+    resetAt?: string,
   ) {
     super(message);
     this.name = 'GitHubProjectError';
     this.code = code;
     this.status = status;
+    this.resetAt = resetAt;
   }
 }
 
@@ -58,19 +75,23 @@ interface RawRepoBase {
   primaryLanguage?: { name: string; color?: string | null } | null;
 }
 
-interface RawPrNode {
+interface RawPrStub {
+  __typename?: string;
   id: string;
   number: number;
   title: string;
   url?: string | null;
   state: 'OPEN' | 'CLOSED' | 'MERGED';
   isDraft: boolean;
-  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
   createdAt: string;
   updatedAt: string;
   author?: RawUser | null;
-  assignees?: { nodes?: Array<RawUser | null> | null } | null;
   repository?: RawRepoBase | null;
+}
+
+interface RawPrNode extends RawPrStub {
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
+  assignees?: { nodes?: Array<RawUser | null> | null } | null;
   reviewRequests?: {
     nodes?: Array<{ requestedReviewer?: RawUser | null } | null> | null;
   } | null;
@@ -108,9 +129,9 @@ interface RawPrNode {
   } | null;
 }
 
-interface RawRepoWithPrs extends RawRepoBase {
+interface RawRepoWithPrIds extends RawRepoBase {
   pullRequests?: {
-    nodes?: Array<RawPrNode | null> | null;
+    nodes?: Array<{ id: string } | null> | null;
   } | null;
 }
 
@@ -131,8 +152,8 @@ interface RawIssueNode {
     nodes?: Array<{
       __typename?: string;
       willCloseTarget?: boolean | null;
-      subject?: (RawPrNode & { __typename?: string }) | null;
-      source?: (RawPrNode & { __typename?: string }) | null;
+      subject?: (RawPrStub & { __typename?: string }) | null;
+      source?: (RawPrStub & { __typename?: string }) | null;
     } | null> | null;
   } | null;
 }
@@ -158,7 +179,7 @@ interface RawProjectItemNode {
       field?: { name?: string | null } | null;
     } | null> | null;
   } | null;
-  content?: RawIssueNode | (RawPrNode & { __typename: 'PullRequest' }) | RawDraftNode | null;
+  content?: RawIssueNode | (RawPrStub & { __typename: 'PullRequest' }) | RawDraftNode | null;
 }
 
 interface RawProjectSummary {
@@ -227,10 +248,34 @@ function dedupePeople(people: Array<PersonInfo | null | undefined>): PersonInfo[
   return Array.from(seen.values());
 }
 
+interface RateLimitTracker {
+  remaining: number | null;
+  resetAt: string | null;
+}
+
+function parseResetAtHeader(headerVal: string | null): string | null {
+  if (!headerVal) return null;
+  const epochSeconds = Number(headerVal);
+  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return null;
+  return new Date(epochSeconds * 1000).toISOString();
+}
+
+function buildRateLimitMessage(resetAt: string | null): string {
+  if (resetAt) {
+    const diffMs = new Date(resetAt).getTime() - Date.now();
+    if (diffMs > 0) {
+      const mins = Math.max(1, Math.ceil(diffMs / 60_000));
+      return `سقف درخواست‌های API گیتهاب پر شده است. حدود ${mins} دقیقه دیگر به‌صورت خودکار باز می‌شود (یا می‌توانید با حساب گیتهاب خودتان وارد شوید).`;
+    }
+  }
+  return 'سقف درخواست‌های API گیتهاب پر شده است. چند دقیقه بعد دوباره تلاش کنید.';
+}
+
 async function githubGraphQL<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
+  tracker?: RateLimitTracker,
 ): Promise<T> {
   const response = await fetch(GITHUB_GRAPHQL_URL, {
     method: 'POST',
@@ -243,6 +288,19 @@ async function githubGraphQL<T>(
     body: JSON.stringify({ query, variables }),
   });
 
+  const remainingHeader = response.headers.get('x-ratelimit-remaining');
+  const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset'));
+  if (tracker) {
+    if (remainingHeader !== null) {
+      const parsedRemaining = Number(remainingHeader);
+      if (Number.isFinite(parsedRemaining)) {
+        tracker.remaining =
+          tracker.remaining === null ? parsedRemaining : Math.min(tracker.remaining, parsedRemaining);
+      }
+    }
+    if (resetAt) tracker.resetAt = resetAt;
+  }
+
   if (response.status === 401) {
     throw new GitHubProjectError(
       'UNAUTHORIZED',
@@ -251,15 +309,16 @@ async function githubGraphQL<T>(
     );
   }
 
+  if (response.status === 429 || (response.status === 403 && remainingHeader === '0')) {
+    throw new GitHubProjectError(
+      'RATE_LIMITED',
+      buildRateLimitMessage(resetAt),
+      429,
+      resetAt || undefined,
+    );
+  }
+
   if (response.status === 403) {
-    const remaining = response.headers.get('x-ratelimit-remaining');
-    if (remaining === '0') {
-      throw new GitHubProjectError(
-        'RATE_LIMITED',
-        'سقف درخواست‌های API گیتهاب پر شده است. چند دقیقه بعد دوباره تلاش کنید.',
-        429,
-      );
-    }
     throw new GitHubProjectError(
       'FORBIDDEN',
       'دسترسی کافی برای خواندن پروژه گیتهاب وجود ندارد. مطمئن شوید دسترسی read:project و repo فعال است.',
@@ -271,6 +330,18 @@ async function githubGraphQL<T>(
     data?: T;
     errors?: Array<{ message: string; type?: string }>;
   };
+
+  const rateLimitedError = payload.errors?.find(
+    (err) => err.type === 'RATE_LIMITED' || /rate limit/i.test(err.message || ''),
+  );
+  if (rateLimitedError) {
+    throw new GitHubProjectError(
+      'RATE_LIMITED',
+      buildRateLimitMessage(resetAt),
+      429,
+      resetAt || undefined,
+    );
+  }
 
   if (!response.ok) {
     throw new GitHubProjectError(
@@ -298,16 +369,16 @@ async function githubGraphQL<T>(
 const DISCOVER_PROJECTS_QUERY = `
 query DiscoverProjects($ownerLogin: String!, $searchQuery: String) {
   viewer {
-    projectsV2(first: 25, query: $searchQuery) {
+    projectsV2(first: 15, query: $searchQuery) {
       nodes {
         id
         title
         url
       }
     }
-    organizations(first: 20) {
+    organizations(first: 10) {
       nodes {
-        projectsV2(first: 25, query: $searchQuery) {
+        projectsV2(first: 10, query: $searchQuery) {
           nodes {
             id
             title
@@ -318,7 +389,7 @@ query DiscoverProjects($ownerLogin: String!, $searchQuery: String) {
     }
   }
   ownerUser: user(login: $ownerLogin) {
-    projectsV2(first: 25, query: $searchQuery) {
+    projectsV2(first: 15, query: $searchQuery) {
       nodes {
         id
         title
@@ -371,8 +442,16 @@ function pickMatchingProject(data: DiscoverProjectsData): RawProjectSummary | nu
 
 async function findTargetProject(
   token: string,
+  cacheKey: string,
   ownerLoginOverride?: string,
+  tracker?: RateLimitTracker,
 ): Promise<RawProjectSummary> {
+  const now = Date.now();
+  const cachedProject = projectDiscoveryCache.get(cacheKey);
+  if (cachedProject && cachedProject.expiresAt > now) {
+    return cachedProject.project;
+  }
+
   const envOwner =
     typeof process !== 'undefined' && process.env ? process.env['GITHUB_PROJECT_OWNER'] : undefined;
   const ownerLogin = ownerLoginOverride || envOwner || DEFAULT_OWNER_LOGIN;
@@ -381,17 +460,31 @@ async function findTargetProject(
     token,
     DISCOVER_PROJECTS_QUERY,
     { ownerLogin, searchQuery: TARGET_PROJECT_TITLE },
+    tracker,
   );
   const match = pickMatchingProject(filteredData);
-  if (match) return match;
+  if (match) {
+    projectDiscoveryCache.set(cacheKey, {
+      project: match,
+      expiresAt: now + PROJECT_DISCOVERY_TTL_MS,
+    });
+    return match;
+  }
 
   const unfilteredData = await githubGraphQL<DiscoverProjectsData>(
     token,
     DISCOVER_PROJECTS_QUERY,
     { ownerLogin, searchQuery: null },
+    tracker,
   );
   const fallbackMatch = pickMatchingProject(unfilteredData);
-  if (fallbackMatch) return fallbackMatch;
+  if (fallbackMatch) {
+    projectDiscoveryCache.set(cacheKey, {
+      project: fallbackMatch,
+      expiresAt: now + PROJECT_DISCOVERY_TTL_MS,
+    });
+    return fallbackMatch;
+  }
 
   throw new GitHubProjectError(
     'PROJECT_NOT_FOUND',
@@ -399,6 +492,37 @@ async function findTargetProject(
     404,
   );
 }
+
+const PR_STUB_FRAGMENT = `
+fragment PrStubFields on PullRequest {
+  id
+  number
+  title
+  url
+  state
+  isDraft
+  createdAt
+  updatedAt
+  author {
+    __typename
+    login
+    avatarUrl
+    ... on User {
+      name
+    }
+  }
+  repository {
+    id
+    name
+    url
+    description
+    primaryLanguage {
+      name
+      color
+    }
+  }
+}
+`;
 
 const PR_FRAGMENT = `
 fragment PrFields on PullRequest {
@@ -419,7 +543,7 @@ fragment PrFields on PullRequest {
       name
     }
   }
-  assignees(first: 10) {
+  assignees(first: 8) {
     nodes {
       __typename
       login
@@ -437,7 +561,7 @@ fragment PrFields on PullRequest {
       color
     }
   }
-  reviewRequests(first: 15) {
+  reviewRequests(first: 10) {
     nodes {
       requestedReviewer {
         __typename
@@ -454,7 +578,7 @@ fragment PrFields on PullRequest {
       }
     }
   }
-  latestOpinionatedReviews(first: 15) {
+  latestOpinionatedReviews(first: 10) {
     nodes {
       state
       submittedAt
@@ -468,7 +592,7 @@ fragment PrFields on PullRequest {
       }
     }
   }
-  reviews(last: 20) {
+  reviews(last: 12) {
     nodes {
       state
       submittedAt
@@ -483,7 +607,7 @@ fragment PrFields on PullRequest {
       }
     }
   }
-  comments(last: 15) {
+  comments(last: 10) {
     nodes {
       createdAt
       author {
@@ -504,7 +628,7 @@ fragment PrFields on PullRequest {
       }
     }
   }
-  closingIssuesReferences(first: 10) {
+  closingIssuesReferences(first: 8) {
     nodes {
       id
       number
@@ -513,15 +637,27 @@ fragment PrFields on PullRequest {
 }
 `;
 
-const PROJECT_DETAILS_QUERY = `
+const FETCH_PRS_BY_IDS_QUERY = `
 ${PR_FRAGMENT}
+query FetchPullRequestsByIds($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    __typename
+    ... on PullRequest {
+      ...PrFields
+    }
+  }
+}
+`;
+
+const PROJECT_DETAILS_QUERY = `
+${PR_STUB_FRAGMENT}
 query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) {
   node(id: $projectId) {
     ... on ProjectV2 {
       id
       title
       url
-      repositories(first: 50) @include(if: $includeRepos) {
+      repositories(first: 30) @include(if: $includeRepos) {
         nodes {
           id
           name
@@ -531,9 +667,9 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
             name
             color
           }
-          pullRequests(first: 30, states: OPEN) {
+          pullRequests(first: 20, states: OPEN) {
             nodes {
-              ...PrFields
+              id
             }
           }
         }
@@ -547,7 +683,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
           id
           createdAt
           updatedAt
-          fieldValues(first: 15) {
+          fieldValues(first: 12) {
             nodes {
               __typename
               ... on ProjectV2ItemFieldSingleSelectValue {
@@ -596,7 +732,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                   color
                 }
               }
-              assignees(first: 10) {
+              assignees(first: 8) {
                 nodes {
                   __typename
                   login
@@ -604,20 +740,20 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                   avatarUrl
                 }
               }
-              labels(first: 10) {
+              labels(first: 8) {
                 nodes {
                   name
                   color
                 }
               }
-              timelineItems(first: 25, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT, CROSS_REFERENCED_EVENT]) {
+              timelineItems(first: 15, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT, CROSS_REFERENCED_EVENT]) {
                 nodes {
                   __typename
                   ... on ConnectedEvent {
                     subject {
                       __typename
                       ... on PullRequest {
-                        ...PrFields
+                        ...PrStubFields
                       }
                     }
                   }
@@ -634,7 +770,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                     source {
                       __typename
                       ... on PullRequest {
-                        ...PrFields
+                        ...PrStubFields
                       }
                     }
                   }
@@ -642,14 +778,14 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
               }
             }
             ... on PullRequest {
-              ...PrFields
+              ...PrStubFields
             }
             ... on DraftIssue {
               id
               title
               createdAt
               updatedAt
-              assignees(first: 10) {
+              assignees(first: 8) {
                 nodes {
                   __typename
                   login
@@ -671,12 +807,35 @@ interface ProjectDetailsPage {
     id?: string;
     title?: string;
     url?: string | null;
-    repositories?: { nodes?: Array<RawRepoWithPrs | null> | null } | null;
+    repositories?: { nodes?: Array<RawRepoWithPrIds | null> | null } | null;
     items?: {
       pageInfo?: { hasNextPage: boolean; endCursor: string | null } | null;
       nodes?: Array<RawProjectItemNode | null> | null;
     } | null;
   } | null;
+}
+
+interface PullRequestsByIdsData {
+  nodes?: Array<(RawPrNode & { __typename?: string }) | null> | null;
+}
+
+function normalizePrStub(stub: RawPrStub): LinkedPullRequest {
+  return {
+    id: stub.id,
+    number: stub.number,
+    title: stub.title,
+    url: sanitizeHttpsUrl(stub.url),
+    repoName: stub.repository?.name || null,
+    state: stub.state,
+    isDraft: Boolean(stub.isDraft),
+    reviewDecision: null,
+    author: sanitizePerson(stub.author),
+    requestedReviewers: [],
+    reviews: [],
+    latestCommitAt: null,
+    createdAt: stub.createdAt,
+    updatedAt: stub.updatedAt,
+  };
 }
 
 function normalizePr(raw: RawPrNode): LinkedPullRequest {
@@ -1113,22 +1272,41 @@ async function sha256Hex(value: string): Promise<string> {
     .join('');
 }
 
-export async function fetchGitHubProjectStatus(
+async function fetchFullPullRequestsByIds(
   token: string,
-  authMode: 'token' | 'oauth',
-  forceRefresh = false,
-  ownerLoginOverride?: string,
-): Promise<ProjectStatusResponse> {
-  const cacheKey = await sha256Hex(`${ownerLoginOverride || ''}:${token}`);
-  const now = Date.now();
-  if (!forceRefresh) {
-    const cached = responseCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return cached.data;
+  ids: string[],
+  tracker?: RateLimitTracker,
+): Promise<Map<string, RawPrNode>> {
+  const result = new Map<string, RawPrNode>();
+  const uniqueIds = Array.from(new Set(ids)).filter(Boolean);
+  const BATCH_SIZE = 40;
+
+  for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
+    const batch = uniqueIds.slice(i, i + BATCH_SIZE);
+    const data = await githubGraphQL<PullRequestsByIdsData>(
+      token,
+      FETCH_PRS_BY_IDS_QUERY,
+      { ids: batch },
+      tracker,
+    );
+    for (const node of data.nodes || []) {
+      if (node && node.id && node.__typename === 'PullRequest') {
+        result.set(node.id, node);
+      }
     }
   }
 
-  const targetProject = await findTargetProject(token, ownerLoginOverride);
+  return result;
+}
+
+async function fetchGitHubProjectStatusUncached(
+  token: string,
+  authMode: 'token' | 'oauth',
+  cacheKey: string,
+  ownerLoginOverride?: string,
+): Promise<{ result: ProjectStatusResponse; tracker: RateLimitTracker }> {
+  const tracker: RateLimitTracker = { remaining: null, resetAt: null };
+  const targetProject = await findTargetProject(token, cacheKey, ownerLoginOverride, tracker);
 
   const repoMap = new Map<string, ProjectRepo>();
   const registerRepo = (raw?: RawRepoBase | null): ProjectRepo => {
@@ -1177,7 +1355,7 @@ export async function fetchGitHubProjectStatus(
   };
 
   const rawItems: RawProjectItemNode[] = [];
-  const allRepoOpenPrs: RawPrNode[] = [];
+  const repoOpenPrIds: string[] = [];
   let cursor: string | null = null;
   let pagesFetched = 0;
 
@@ -1186,6 +1364,7 @@ export async function fetchGitHubProjectStatus(
       token,
       PROJECT_DETAILS_QUERY,
       { projectId: targetProject.id, cursor, includeRepos: pagesFetched === 0 },
+      tracker,
     );
 
     const projectNode = page.node;
@@ -1195,8 +1374,8 @@ export async function fetchGitHubProjectStatus(
       for (const repoNode of projectNode.repositories?.nodes || []) {
         if (!repoNode) continue;
         registerRepo(repoNode);
-        for (const pr of repoNode.pullRequests?.nodes || []) {
-          if (pr) allRepoOpenPrs.push(pr);
+        for (const prRef of repoNode.pullRequests?.nodes || []) {
+          if (prRef?.id) repoOpenPrIds.push(prRef.id);
         }
       }
     }
@@ -1211,6 +1390,47 @@ export async function fetchGitHubProjectStatus(
     const pageInfo = projectNode.items?.pageInfo;
     if (!pageInfo?.hasNextPage || !pageInfo.endCursor) break;
     cursor = pageInfo.endCursor;
+  }
+
+  // Collect all unique OPEN PR IDs that need full review/commit/closing-ref details
+  const prIdsToEnrich = new Set<string>(repoOpenPrIds);
+  for (const item of rawItems) {
+    const content = item.content;
+    if (!content) continue;
+    if (content.__typename === 'PullRequest') {
+      if (content.state === 'OPEN') prIdsToEnrich.add(content.id);
+    } else if (content.__typename === 'Issue') {
+      const { status } = extractProjectFields(item);
+      if (content.state === 'CLOSED' || isDoneStatus(status)) continue;
+      for (const ev of content.timelineItems?.nodes || []) {
+        if (!ev) continue;
+        if (
+          ev.__typename === 'ConnectedEvent' &&
+          ev.subject?.__typename === 'PullRequest' &&
+          ev.subject.state === 'OPEN'
+        ) {
+          prIdsToEnrich.add(ev.subject.id);
+        } else if (
+          ev.__typename === 'CrossReferencedEvent' &&
+          ev.source?.__typename === 'PullRequest' &&
+          ev.source.state === 'OPEN'
+        ) {
+          prIdsToEnrich.add(ev.source.id);
+        }
+      }
+    }
+  }
+
+  const fullPrById = await fetchFullPullRequestsByIds(
+    token,
+    Array.from(prIdsToEnrich),
+    tracker,
+  );
+
+  const allRepoOpenPrs: RawPrNode[] = [];
+  for (const prId of repoOpenPrIds) {
+    const fullPr = fullPrById.get(prId);
+    if (fullPr) allRepoOpenPrs.push(fullPr);
   }
 
   // Track all project issues (and specifically open project issues)
@@ -1228,7 +1448,10 @@ export async function fetchGitHubProjectStatus(
     }
   }
 
+  const indexedClosingPrIds = new Set<string>();
   const indexPrClosingRefs = (prNode: RawPrNode) => {
+    if (indexedClosingPrIds.has(prNode.id)) return;
+    indexedClosingPrIds.add(prNode.id);
     const normalized = normalizePr(prNode);
     for (const ref of prNode.closingIssuesReferences?.nodes || []) {
       if (ref?.id && allIssueIdsInProject.has(ref.id)) {
@@ -1239,13 +1462,8 @@ export async function fetchGitHubProjectStatus(
     }
   };
 
-  for (const prNode of allRepoOpenPrs) {
+  for (const prNode of fullPrById.values()) {
     indexPrClosingRefs(prNode);
-  }
-  for (const item of rawItems) {
-    if (item.content?.__typename === 'PullRequest') {
-      indexPrClosingRefs(item.content);
-    }
   }
 
   const trackedItems: TrackedItem[] = [];
@@ -1273,21 +1491,30 @@ export async function fetchGitHubProjectStatus(
       for (const ev of content.timelineItems?.nodes || []) {
         if (!ev) continue;
         if (ev.__typename === 'ConnectedEvent' && ev.subject?.__typename === 'PullRequest') {
-          connectedPrMap.set(ev.subject.id, normalizePr(ev.subject));
+          const fullPr = fullPrById.get(ev.subject.id);
+          connectedPrMap.set(
+            ev.subject.id,
+            fullPr ? normalizePr(fullPr) : normalizePrStub(ev.subject),
+          );
         } else if (ev.__typename === 'DisconnectedEvent' && ev.subject?.id) {
           connectedPrMap.delete(ev.subject.id);
         } else if (
           ev.__typename === 'CrossReferencedEvent' &&
           ev.source?.__typename === 'PullRequest'
         ) {
+          const fullPr = fullPrById.get(ev.source.id);
+          const closingRefsCount = fullPr?.closingIssuesReferences?.nodes?.length || 0;
           const isSameRepoOpenDraft =
             isActiveIssue &&
             ev.source.state === 'OPEN' &&
             ev.source.isDraft &&
             ev.source.repository?.id === content.repository?.id &&
-            (ev.source.closingIssuesReferences?.nodes?.length || 0) === 0;
+            closingRefsCount === 0;
           if (ev.willCloseTarget === true || isSameRepoOpenDraft) {
-            connectedPrMap.set(ev.source.id, normalizePr(ev.source));
+            connectedPrMap.set(
+              ev.source.id,
+              fullPr ? normalizePr(fullPr) : normalizePrStub(ev.source),
+            );
           }
         }
       }
@@ -1337,7 +1564,8 @@ export async function fetchGitHubProjectStatus(
         updatedAt: content.updatedAt,
       });
     } else if (content.__typename === 'PullRequest') {
-      const linkedToOpenTrackedIssue = (content.closingIssuesReferences?.nodes || []).some(
+      const fullPr = fullPrById.get(content.id);
+      const linkedToOpenTrackedIssue = (fullPr?.closingIssuesReferences?.nodes || []).some(
         (ref) => ref?.id && openIssueIdsInProject.has(ref.id),
       );
       if (linkedToOpenTrackedIssue) {
@@ -1345,12 +1573,12 @@ export async function fetchGitHubProjectStatus(
         continue;
       }
 
-      const repo = registerRepo(content.repository);
-      const normalizedPr = normalizePr(content);
+      const repo = registerRepo(fullPr?.repository || content.repository);
+      const normalizedPr = fullPr ? normalizePr(fullPr) : normalizePrStub(content);
       if (normalizedPr.state === 'OPEN') attachedOpenPrIds.add(normalizedPr.id);
 
       const assignees = dedupePeople(
-        (content.assignees?.nodes || []).map((a) => sanitizePerson(a)),
+        (fullPr?.assignees?.nodes || []).map((a) => sanitizePerson(a)),
       );
       const isClosedOrDone = content.state !== 'OPEN' || isDoneStatus(projectStatus);
       const classification = classifyActiveItem({
@@ -1579,15 +1807,84 @@ export async function fetchGitHubProjectStatus(
     summary,
   };
 
-  for (const [k, entry] of responseCache.entries()) {
-    if (entry.expiresAt <= now) responseCache.delete(k);
-  }
-  while (responseCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = responseCache.keys().next().value;
-    if (!oldestKey) break;
-    responseCache.delete(oldestKey);
-  }
-  responseCache.set(cacheKey, { data: result, expiresAt: now + CACHE_TTL_MS });
+  return { result, tracker };
+}
 
-  return result;
+export async function fetchGitHubProjectStatus(
+  token: string,
+  authMode: 'token' | 'oauth',
+  forceRefresh = false,
+  ownerLoginOverride?: string,
+): Promise<ProjectStatusResponse> {
+  const cacheKey = await sha256Hex(`${ownerLoginOverride || ''}:${token}`);
+  const now = Date.now();
+  const cached = responseCache.get(cacheKey);
+
+  if (cached) {
+    if (!forceRefresh && cached.expiresAt > now) {
+      return cached.data;
+    }
+    if (forceRefresh && now - cached.fetchedAtMs < MIN_FORCE_REFRESH_INTERVAL_MS) {
+      return cached.data;
+    }
+  }
+
+  const existingInFlight = inFlightRequests.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const requestPromise = (async () => {
+    try {
+      const { result, tracker } = await fetchGitHubProjectStatusUncached(
+        token,
+        authMode,
+        cacheKey,
+        ownerLoginOverride,
+      );
+      const completedAt = Date.now();
+      const ttlMs =
+        tracker.remaining !== null && tracker.remaining < 500
+          ? LOW_QUOTA_CACHE_TTL_MS
+          : CACHE_TTL_MS;
+
+      for (const [k, entry] of responseCache.entries()) {
+        if (completedAt - entry.fetchedAtMs > STALE_FALLBACK_MAX_AGE_MS) {
+          responseCache.delete(k);
+        }
+      }
+      while (responseCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = responseCache.keys().next().value;
+        if (!oldestKey) break;
+        responseCache.delete(oldestKey);
+      }
+      responseCache.set(cacheKey, {
+        data: result,
+        fetchedAtMs: completedAt,
+        expiresAt: completedAt + ttlMs,
+      });
+
+      return result;
+    } catch (err) {
+      const stale = responseCache.get(cacheKey);
+      const isRecoverable =
+        err instanceof GitHubProjectError &&
+        (err.code === 'RATE_LIMITED' || err.status >= 500);
+
+      if (
+        isRecoverable &&
+        stale &&
+        Date.now() - stale.fetchedAtMs < STALE_FALLBACK_MAX_AGE_MS
+      ) {
+        stale.expiresAt = Date.now() + LOW_QUOTA_CACHE_TTL_MS;
+        return stale.data;
+      }
+      throw err;
+    } finally {
+      inFlightRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightRequests.set(cacheKey, requestPromise);
+  return requestPromise;
 }

@@ -193,6 +193,7 @@ app.get('/api/project-status', async (req, res) => {
       res.status(err.status).json({
         code: err.code,
         error: err.message,
+        resetAt: err.resetAt ?? null,
         oauthConfigured: isOAuthConfigured(),
       });
       return;
