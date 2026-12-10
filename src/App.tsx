@@ -40,6 +40,7 @@ import {
   unlockNotificationAudio,
   type NotificationSoundPreset,
 } from './utils/notificationSound';
+import { NonJsonResponseError, parseJsonResponse } from './utils/apiClient';
 
 type ViewMode = 'action_by' | 'waiting_for' | 'repos' | 'table';
 type ActionFilter = 'active' | 'implementation' | 'code_review' | 'backlog_blocked' | 'all';
@@ -318,7 +319,10 @@ export default function App() {
           credentials: 'include',
           cache: 'no-store',
         });
-        const authJson = (await authRes.json()) as AuthStatusResponse;
+        const authJson = await parseJsonResponse<AuthStatusResponse>(authRes);
+        if (!authRes.ok) {
+          throw new NonJsonResponseError(authRes.status, false);
+        }
         setAuthStatus(authJson);
 
         if (!authJson.authenticated) {
@@ -333,11 +337,13 @@ export default function App() {
           credentials: 'include',
           cache: 'no-store',
         });
-        const payload = (await resp.json()) as ProjectStatusResponse & {
-          code?: string;
-          error?: string;
-          resetAt?: string | null;
-        };
+        const payload = await parseJsonResponse<
+          ProjectStatusResponse & {
+            code?: string;
+            error?: string;
+            resetAt?: string | null;
+          }
+        >(resp);
 
         if (!resp.ok) {
           if (payload.code === 'RATE_LIMITED' && payload.resetAt) {
@@ -382,10 +388,15 @@ export default function App() {
           if (!current) return null;
           return payload.items.find((it) => it.id === current.id) || current;
         });
-      } catch {
+      } catch (err) {
         if (!silent) {
-          setErrorCode('NETWORK_ERROR');
-          setErrorMessage('امکان ارتباط با سرور وجود ندارد. لطفاً دوباره تلاش کنید.');
+          if (err instanceof NonJsonResponseError) {
+            setErrorCode('API_ERROR');
+            setErrorMessage(err.message);
+          } else {
+            setErrorCode('NETWORK_ERROR');
+            setErrorMessage('امکان ارتباط با سرور وجود ندارد. لطفاً دوباره تلاش کنید.');
+          }
           setData((current) => {
             if (current) return current;
             const cached = loadCachedSnapshot();

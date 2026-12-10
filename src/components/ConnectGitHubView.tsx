@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, KeyRound, RefreshCw } from 'lucide-react';
+import { parseJsonResponse } from '../utils/apiClient';
 
 interface ConnectGitHubViewProps {
   oauthConfigured: boolean;
@@ -61,7 +62,7 @@ export function ConnectGitHubView({
     setConnecting(true);
     try {
       const response = await fetch('/api/auth/url', { credentials: 'include' });
-      const data = (await response.json()) as { url?: string; error?: string };
+      const data = await parseJsonResponse<{ url?: string; error?: string }>(response);
       if (!response.ok || !data.url) {
         throw new Error(data.error || 'امکان شروع اتصال OAuth گیتهاب وجود ندارد.');
       }
@@ -83,7 +84,7 @@ export function ConnectGitHubView({
         try {
           const statusRes = await fetch('/api/auth/status', { credentials: 'include' });
           if (statusRes.ok) {
-            const statusData = (await statusRes.json()) as { authenticated: boolean };
+            const statusData = await parseJsonResponse<{ authenticated: boolean }>(statusRes);
             if (statusData.authenticated) onConnected();
           }
         } catch {
