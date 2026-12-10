@@ -1,0 +1,14 @@
+{
+  "name": "riton-pending-tracker",
+  "main": "./worker.ts",
+  "compatibility_date": "2026-06-01",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/auth/*"
+    ]
+  }
+}
