@@ -73,6 +73,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/auth/status', (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const { token, authMode } = resolveAuth(req);
   res.json({
     authenticated: Boolean(token),
@@ -177,6 +178,7 @@ app.post('/api/auth/logout', (req, res) => {
 });
 
 app.get('/api/project-status', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const { token, authMode } = resolveAuth(req);
   if (!token || authMode === 'none') {
     res.status(401).json({

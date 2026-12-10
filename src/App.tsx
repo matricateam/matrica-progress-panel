@@ -45,7 +45,7 @@ type ViewMode = 'action_by' | 'waiting_for' | 'repos' | 'table';
 type ActionFilter = 'active' | 'implementation' | 'code_review' | 'backlog_blocked' | 'all';
 type SortMode = 'oldest_waiting' | 'recent_updated' | 'repo';
 
-const AUTO_SYNC_SECONDS = 60;
+const AUTO_SYNC_SECONDS = 30;
 const SNAPSHOT_STORAGE_KEY = 'riton-last-project-snapshot-v1';
 const BASE_TITLE = 'Riton Hackathon ID 2026 — وضعیت موارد در انتظار';
 
@@ -172,7 +172,7 @@ export default function App() {
   const [rateLimitResetAt, setRateLimitResetAt] = useState<string | null>(null);
   const [forceOAuthView, setForceOAuthView] = useState(false);
 
-  // 60-second auto-sync state
+  // 30-second auto-sync state
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [secondsUntilSync, setSecondsUntilSync] = useState(AUTO_SYNC_SECONDS);
 
@@ -202,6 +202,7 @@ export default function App() {
   const prevItemsRef = useRef<TrackedItem[] | null>(null);
   const inFlightRef = useRef(false);
   const itemsByIdRef = useRef<Map<string, TrackedItem>>(new Map());
+  const nextSyncAtRef = useRef<number>(Date.now() + AUTO_SYNC_SECONDS * 1000);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -294,6 +295,11 @@ export default function App() {
     [soundEnabled, soundPreset, sendOsNotification],
   );
 
+  const fireNotificationsRef = useRef(fireNotifications);
+  useEffect(() => {
+    fireNotificationsRef.current = fireNotifications;
+  }, [fireNotifications]);
+
   const loadProjectStatus = useCallback(
     async (options: { forceRefresh?: boolean; silent?: boolean } = {}) => {
       const { forceRefresh = false, silent = false } = options;
@@ -308,7 +314,10 @@ export default function App() {
       }
 
       try {
-        const authRes = await fetch('/api/auth/status', { credentials: 'include' });
+        const authRes = await fetch('/api/auth/status', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         const authJson = (await authRes.json()) as AuthStatusResponse;
         setAuthStatus(authJson);
 
@@ -320,7 +329,10 @@ export default function App() {
         }
 
         const endpoint = forceRefresh ? '/api/project-status?refresh=1' : '/api/project-status';
-        const resp = await fetch(endpoint, { credentials: 'include' });
+        const resp = await fetch(endpoint, {
+          credentials: 'include',
+          cache: 'no-store',
+        });
         const payload = (await resp.json()) as ProjectStatusResponse & {
           code?: string;
           error?: string;
@@ -352,7 +364,7 @@ export default function App() {
         if (prevItemsRef.current !== null) {
           const detected = detectNewNotifications(prevItemsRef.current, payload.items);
           if (detected.length > 0) {
-            fireNotifications(detected);
+            fireNotificationsRef.current(detected);
           }
         }
         prevItemsRef.current = payload.items;
@@ -363,6 +375,7 @@ export default function App() {
         setErrorCode(null);
         setErrorMessage(null);
         setRateLimitResetAt(null);
+        nextSyncAtRef.current = Date.now() + AUTO_SYNC_SECONDS * 1000;
         setSecondsUntilSync(AUTO_SYNC_SECONDS);
 
         setSelectedItem((current) => {
@@ -388,35 +401,50 @@ export default function App() {
         }
       }
     },
-    [fireNotifications],
+    [],
   );
 
   useEffect(() => {
     loadProjectStatus({ forceRefresh: false, silent: false });
   }, [loadProjectStatus]);
 
-  // 60-second automatic sync timer (uses shared server cache & pauses when tab hidden or rate-limited)
+  // 30-second wall-clock automatic sync timer (drift-free, works in background tabs & catches up on focus)
   useEffect(() => {
     if (!autoSyncEnabled || !authStatus?.authenticated) return;
 
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
+    const tick = () => {
       if (rateLimitResetAt) {
         const resetMs = new Date(rateLimitResetAt).getTime();
         if (Number.isFinite(resetMs) && Date.now() < resetMs) {
           return;
         }
       }
-      setSecondsUntilSync((prev) => {
-        if (prev <= 1) {
-          void loadProjectStatus({ forceRefresh: false, silent: true });
-          return AUTO_SYNC_SECONDS;
-        }
-        return prev - 1;
-      });
-    }, 1000);
 
-    return () => window.clearInterval(timer);
+      const now = Date.now();
+      const remainingMs = nextSyncAtRef.current - now;
+      if (remainingMs <= 0) {
+        nextSyncAtRef.current = now + AUTO_SYNC_SECONDS * 1000;
+        setSecondsUntilSync(AUTO_SYNC_SECONDS);
+        if (!inFlightRef.current) {
+          void loadProjectStatus({ forceRefresh: false, silent: true });
+        }
+      } else {
+        setSecondsUntilSync(Math.ceil(remainingMs / 1000));
+      }
+    };
+
+    const timer = window.setInterval(tick, 1000);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        tick();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [autoSyncEnabled, authStatus?.authenticated, rateLimitResetAt, loadProjectStatus]);
 
   const handleToggleSound = () => {
@@ -961,7 +989,7 @@ export default function App() {
                 <div className="px-2 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-slate-700 dark:text-slate-300 font-medium">
-                      بروزرسانی خودکار (۶۰ ثانیه)
+                      بروزرسانی خودکار (۳۰ ثانیه)
                     </div>
                     <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
                       {autoSyncEnabled
@@ -972,8 +1000,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setAutoSyncEnabled((prev) => !prev);
-                      setSecondsUntilSync(AUTO_SYNC_SECONDS);
+                      setAutoSyncEnabled((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          nextSyncAtRef.current = Date.now() + AUTO_SYNC_SECONDS * 1000;
+                          setSecondsUntilSync(AUTO_SYNC_SECONDS);
+                        }
+                        return next;
+                      });
                     }}
                     aria-label={autoSyncEnabled ? 'توقف بروزرسانی خودکار' : 'شروع بروزرسانی خودکار'}
                     className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
