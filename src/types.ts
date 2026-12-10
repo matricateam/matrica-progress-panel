@@ -10,6 +10,7 @@ export type PendingKind =
   | 'implementation'
   | 'changes_requested'
   | 'commented_awaiting_author'
+  | 'mentioned_awaiting_response'
   | 'code_review'
   | 'ready_to_merge'
   | 'unassigned_implementation'
@@ -19,6 +20,14 @@ export type PendingKind =
   | 'completed';
 
 export type PendingCategory = 'implementation' | 'code_review' | 'backlog' | 'completed';
+
+export interface ActiveMention {
+  mentioned: PersonInfo;
+  mentionedBy: PersonInfo | null;
+  at: string;
+  source: 'issue' | 'pull_request';
+  prNumber?: number | null;
+}
 
 export interface PrReviewSummary {
   state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING' | string;
@@ -78,6 +87,7 @@ export interface TrackedItem {
   requestedBy: PersonInfo[];
   waitingSummary: string;
   requesterContext: string | null;
+  activeMentions?: ActiveMention[];
   createdAt: string;
   updatedAt: string;
   waitingSince: string;

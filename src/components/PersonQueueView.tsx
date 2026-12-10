@@ -231,7 +231,7 @@ export function PersonQueueView({
   return (
     <div className="space-y-6">
       <div className="px-1 text-xs text-slate-500 dark:text-slate-400">
-        این نما نشان می‌دهد <strong className="font-semibold text-slate-800 dark:text-slate-200">چه موارد و ایشوهایی الان منتظر اقدام هر عضو تیم هستند</strong> (پیاده‌سازی، اصلاح کد، Code Review و Merge).
+        این نما نشان می‌دهد <strong className="font-semibold text-slate-800 dark:text-slate-200">چه موارد و ایشوهایی الان منتظر اقدام هر عضو تیم هستند</strong> (پیاده‌سازی، اصلاح کد، Code Review، Merge و منشن در کامنت).
       </div>
 
       {personGroups.map((group) => {

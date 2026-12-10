@@ -1,4 +1,5 @@
 import type {
+  ActiveMention,
   LinkedPullRequest,
   PendingCategory,
   PendingKind,
@@ -18,7 +19,9 @@ const LOW_QUOTA_CACHE_TTL_MS = 180_000;
 const STALE_FALLBACK_MAX_AGE_MS = 4 * 60 * 60 * 1000;
 const MIN_FORCE_REFRESH_INTERVAL_MS = 10_000;
 const PROJECT_DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
+const USER_RESOLUTION_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 50;
+const MAX_USER_CACHE_ENTRIES = 400;
 
 interface CacheEntry {
   data: ProjectStatusResponse;
@@ -31,14 +34,21 @@ interface ProjectCacheEntry {
   expiresAt: number;
 }
 
+interface ResolvedUserCacheEntry {
+  person: PersonInfo | null;
+  expiresAt: number;
+}
+
 const globalCache = globalThis as typeof globalThis & {
   __githubProjectCache?: Map<string, CacheEntry>;
   __githubProjectDiscoveryCache?: Map<string, ProjectCacheEntry>;
   __githubProjectInFlight?: Map<string, Promise<ProjectStatusResponse>>;
+  __githubUserResolutionCache?: Map<string, ResolvedUserCacheEntry>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
 const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
 const inFlightRequests = (globalCache.__githubProjectInFlight ??= new Map());
+const userResolutionCache = (globalCache.__githubUserResolutionCache ??= new Map());
 
 export class GitHubProjectError extends Error {
   code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'PROJECT_NOT_FOUND' | 'RATE_LIMITED' | 'API_ERROR';
@@ -89,6 +99,12 @@ interface RawPrStub {
   repository?: RawRepoBase | null;
 }
 
+interface RawCommentNode {
+  createdAt: string;
+  body?: string | null;
+  author?: RawUser | null;
+}
+
 interface RawPrNode extends RawPrStub {
   reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
   assignees?: { nodes?: Array<RawUser | null> | null } | null;
@@ -107,13 +123,19 @@ interface RawPrNode extends RawPrStub {
       state: string;
       submittedAt: string | null;
       createdAt: string;
+      body?: string | null;
       author?: RawUser | null;
     } | null> | null;
   } | null;
   comments?: {
+    nodes?: Array<RawCommentNode | null> | null;
+  } | null;
+  reviewThreads?: {
     nodes?: Array<{
-      createdAt: string;
-      author?: RawUser | null;
+      isResolved?: boolean | null;
+      comments?: {
+        nodes?: Array<RawCommentNode | null> | null;
+      } | null;
     } | null> | null;
   } | null;
   commits?: {
@@ -148,6 +170,7 @@ interface RawIssueNode {
   repository?: RawRepoBase | null;
   assignees?: { nodes?: Array<RawUser | null> | null } | null;
   labels?: { nodes?: Array<{ name: string; color: string } | null> | null } | null;
+  comments?: { nodes?: Array<RawCommentNode | null> | null } | null;
   timelineItems?: {
     nodes?: Array<{
       __typename?: string;
@@ -246,6 +269,256 @@ function dedupePeople(people: Array<PersonInfo | null | undefined>): PersonInfo[
     }
   }
   return Array.from(seen.values());
+}
+
+const IGNORED_MENTION_HANDLES = new Set([
+  // Common CSS / JS / JSDoc / framework annotations
+  'import',
+  'media',
+  'keyframes',
+  'tailwind',
+  'apply',
+  'layer',
+  'charset',
+  'supports',
+  'font-face',
+  'page',
+  'namespace',
+  'override',
+  'deprecated',
+  'param',
+  'return',
+  'returns',
+  'throws',
+  'typedef',
+  'type',
+  'todo',
+  'fixme',
+  'note',
+  'ts-ignore',
+  'ts-expect-error',
+  'ts-nocheck',
+  'eslint-disable',
+  'component',
+  'injectable',
+  'controller',
+  'module',
+  // Broadcast / pseudo handles
+  'here',
+  'channel',
+  'all',
+  'everyone',
+  'team',
+  'ghost',
+  // Common automated bots
+  'copilot',
+  'dependabot',
+  'github-actions',
+  'coderabbitai',
+  'gemini-code-assist',
+  'renovate',
+  'vercel',
+  'netlify',
+  'sonarcloud',
+  'codecov',
+  'snyk-bot',
+  'mergify',
+  'pre-commit-ci',
+  'kodiak-hq',
+]);
+
+function isBotRawUser(raw: RawUser | null | undefined): boolean {
+  if (!raw) return false;
+  if (raw.__typename === 'Bot') return true;
+  const login = (raw.login || '').trim().toLowerCase();
+  if (!login) return false;
+  return /\[bot\]$/i.test(login) || IGNORED_MENTION_HANDLES.has(login);
+}
+
+function isBotPerson(person: PersonInfo | null | undefined): boolean {
+  if (!person?.handle) return false;
+  const handle = person.handle.replace(/^@/, '').toLowerCase();
+  return /\[bot\]$/i.test(handle) || IGNORED_MENTION_HANDLES.has(handle);
+}
+
+function extractMentionedLogins(body: string | null | undefined): string[] {
+  if (!body) return [];
+  // Strip fenced code blocks, HTML code/pre tags, inline code, and markdown quote lines
+  const cleaned = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/<pre[\s\S]*?<\/pre>/gi, ' ')
+    .replace(/<code[\s\S]*?<\/code>/gi, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/^\s*>.*$/gm, ' ');
+
+  const regex =
+    /(^|[^a-zA-Z0-9_./-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)(?![a-zA-Z0-9_/-])/g;
+  const found = new Set<string>();
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(cleaned)) !== null) {
+    const login = match[2].toLowerCase();
+    if (login.includes('--')) continue;
+    if (IGNORED_MENTION_HANDLES.has(login)) continue;
+    found.add(login);
+  }
+  return Array.from(found);
+}
+
+interface RawMentionActivity {
+  author: PersonInfo | null;
+  isBotAuthor: boolean;
+  createdAt: string;
+  body: string | null | undefined;
+  source: 'issue' | 'pull_request';
+  prNumber?: number | null;
+  skipMentions?: boolean;
+}
+
+function collectRawActivitiesForItem(
+  issueNode: RawIssueNode | null,
+  openPrNodes: RawPrNode[],
+): {
+  activities: RawMentionActivity[];
+  extraActorTimestamps: Array<{ personId: string; tsMs: number }>;
+} {
+  const activities: RawMentionActivity[] = [];
+  const extraActorTimestamps: Array<{ personId: string; tsMs: number }> = [];
+
+  if (issueNode) {
+    for (const c of issueNode.comments?.nodes || []) {
+      if (!c?.createdAt) continue;
+      activities.push({
+        author: sanitizePerson(c.author),
+        isBotAuthor: isBotRawUser(c.author),
+        createdAt: c.createdAt,
+        body: c.body,
+        source: 'issue',
+      });
+    }
+  }
+
+  for (const pr of openPrNodes) {
+    const prAuthor = sanitizePerson(pr.author);
+    if (prAuthor) {
+      const lastCommitNode = pr.commits?.nodes?.[0]?.commit;
+      const latestCommitAt = lastCommitNode?.pushedDate || lastCommitNode?.committedDate;
+      if (latestCommitAt) {
+        const ms = new Date(latestCommitAt).getTime();
+        if (Number.isFinite(ms)) {
+          extraActorTimestamps.push({ personId: prAuthor.id, tsMs: ms });
+        }
+      }
+      const prCreatedMs = new Date(pr.createdAt).getTime();
+      if (Number.isFinite(prCreatedMs)) {
+        extraActorTimestamps.push({ personId: prAuthor.id, tsMs: prCreatedMs });
+      }
+    }
+
+    for (const c of pr.comments?.nodes || []) {
+      if (!c?.createdAt) continue;
+      activities.push({
+        author: sanitizePerson(c.author),
+        isBotAuthor: isBotRawUser(c.author),
+        createdAt: c.createdAt,
+        body: c.body,
+        source: 'pull_request',
+        prNumber: pr.number,
+      });
+    }
+
+    for (const r of pr.reviews?.nodes || []) {
+      if (!r || r.state === 'PENDING') continue;
+      const ts = r.submittedAt || r.createdAt;
+      if (!ts) continue;
+      activities.push({
+        author: sanitizePerson(r.author),
+        isBotAuthor: isBotRawUser(r.author),
+        createdAt: ts,
+        body: r.body,
+        source: 'pull_request',
+        prNumber: pr.number,
+      });
+    }
+
+    for (const thread of pr.reviewThreads?.nodes || []) {
+      if (!thread) continue;
+      const resolved = Boolean(thread.isResolved);
+      for (const tc of thread.comments?.nodes || []) {
+        if (!tc?.createdAt) continue;
+        activities.push({
+          author: sanitizePerson(tc.author),
+          isBotAuthor: isBotRawUser(tc.author),
+          createdAt: tc.createdAt,
+          body: tc.body,
+          source: 'pull_request',
+          prNumber: pr.number,
+          skipMentions: resolved,
+        });
+      }
+    }
+  }
+
+  return { activities, extraActorTimestamps };
+}
+
+function computeUnansweredMentions(
+  issueNode: RawIssueNode | null,
+  openPrNodes: RawPrNode[],
+  resolveLogin: (login: string) => PersonInfo | null,
+): ActiveMention[] {
+  const { activities, extraActorTimestamps } = collectRawActivitiesForItem(issueNode, openPrNodes);
+  if (activities.length === 0) return [];
+
+  const latestActivityByPersonId = new Map<string, number>();
+  const bumpActivity = (personId: string, ms: number) => {
+    const prev = latestActivityByPersonId.get(personId) || 0;
+    if (ms > prev) latestActivityByPersonId.set(personId, ms);
+  };
+
+  for (const extra of extraActorTimestamps) {
+    bumpActivity(extra.personId, extra.tsMs);
+  }
+  for (const act of activities) {
+    if (!act.author || act.isBotAuthor || isBotPerson(act.author)) continue;
+    const ms = new Date(act.createdAt).getTime();
+    if (Number.isFinite(ms)) {
+      bumpActivity(act.author.id, ms);
+    }
+  }
+
+  const unansweredByPersonId = new Map<string, ActiveMention>();
+
+  for (const act of activities) {
+    if (act.skipMentions || act.isBotAuthor || isBotPerson(act.author)) continue;
+    const mentionMs = new Date(act.createdAt).getTime();
+    if (!Number.isFinite(mentionMs)) continue;
+
+    const logins = extractMentionedLogins(act.body);
+    for (const login of logins) {
+      const mentioned = resolveLogin(login);
+      if (!mentioned || isBotPerson(mentioned)) continue;
+      if (act.author && mentioned.id === act.author.id) continue;
+
+      const lastActMs = latestActivityByPersonId.get(mentioned.id) || 0;
+      if (lastActMs > mentionMs) continue;
+
+      const existing = unansweredByPersonId.get(mentioned.id);
+      if (!existing || mentionMs > new Date(existing.at).getTime()) {
+        unansweredByPersonId.set(mentioned.id, {
+          mentioned,
+          mentionedBy: act.author,
+          at: act.createdAt,
+          source: act.source,
+          prNumber: act.prNumber ?? null,
+        });
+      }
+    }
+  }
+
+  return Array.from(unansweredByPersonId.values()).sort(
+    (a, b) => new Date(b.at).getTime() - new Date(a.at).getTime(),
+  );
 }
 
 interface RateLimitTracker {
@@ -597,6 +870,7 @@ fragment PrFields on PullRequest {
       state
       submittedAt
       createdAt
+      body
       author {
         __typename
         login
@@ -610,12 +884,32 @@ fragment PrFields on PullRequest {
   comments(last: 10) {
     nodes {
       createdAt
+      body
       author {
         __typename
         login
         avatarUrl
         ... on User {
           name
+        }
+      }
+    }
+  }
+  reviewThreads(last: 10) {
+    nodes {
+      isResolved
+      comments(last: 6) {
+        nodes {
+          createdAt
+          body
+          author {
+            __typename
+            login
+            avatarUrl
+            ... on User {
+              name
+            }
+          }
         }
       }
     }
@@ -744,6 +1038,20 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                 nodes {
                   name
                   color
+                }
+              }
+              comments(last: 10) {
+                nodes {
+                  createdAt
+                  body
+                  author {
+                    __typename
+                    login
+                    avatarUrl
+                    ... on User {
+                      name
+                    }
+                  }
                 }
               }
               timelineItems(first: 15, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT, CROSS_REFERENCED_EVENT]) {
@@ -880,11 +1188,20 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
     recordActivity(sanitizePerson(r.author), r.state, r.submittedAt);
   }
   for (const c of raw.comments?.nodes || []) {
-    if (!c) continue;
+    if (!c || isBotRawUser(c.author)) continue;
     const commenter = sanitizePerson(c.author);
     if (!commenter) continue;
     // Only record conversation comment if reviewer doesn't already have a newer formal review
     recordActivity(commenter, 'COMMENTED', c.createdAt);
+  }
+  for (const thread of raw.reviewThreads?.nodes || []) {
+    if (!thread) continue;
+    for (const tc of thread.comments?.nodes || []) {
+      if (!tc || isBotRawUser(tc.author)) continue;
+      const commenter = sanitizePerson(tc.author);
+      if (!commenter) continue;
+      recordActivity(commenter, 'COMMENTED', tc.createdAt);
+    }
   }
 
   const reviews = Array.from(latestByReviewer.values()).sort(
@@ -951,11 +1268,40 @@ function isBacklogStatus(status: string | null): boolean {
   return s === 'backlog' || s === 'بک‌لاگ' || s === 'بک لاگ' || s === 'todo' || s === 'to do';
 }
 
+function formatMentionSourceLabel(
+  mentions: ActiveMention[],
+  issueNumber?: number | null,
+): string {
+  const prNumbers = Array.from(
+    new Set(
+      mentions
+        .filter((m) => m.source === 'pull_request' && typeof m.prNumber === 'number')
+        .map((m) => m.prNumber as number),
+    ),
+  );
+  const hasIssueMention = mentions.some((m) => m.source === 'issue');
+
+  if (prNumbers.length > 0 && hasIssueMention) {
+    const prText = prNumbers.map((n) => `#${n}`).join('، ');
+    return `در کامنت ایشو و PR ${prText}`;
+  }
+  if (prNumbers.length > 0) {
+    const prText = prNumbers.map((n) => `#${n}`).join('، ');
+    return `در کامنت PR ${prText}`;
+  }
+  if (hasIssueMention) {
+    return issueNumber ? `در کامنت ایشو #${issueNumber}` : 'در کامنت ایشو';
+  }
+  return 'در کامنت';
+}
+
 function classifyActiveItem(params: {
   isClosedOrDone: boolean;
   assignees: PersonInfo[];
   issueAuthor: PersonInfo | null;
+  issueNumber?: number | null;
   linkedPrs: LinkedPullRequest[];
+  unansweredMentions?: ActiveMention[];
   projectStatus: string | null;
   fallbackUpdatedAt: string;
 }): {
@@ -966,9 +1312,19 @@ function classifyActiveItem(params: {
   requestedBy: PersonInfo[];
   waitingSummary: string;
   requesterContext: string | null;
+  activeMentions: ActiveMention[];
   waitingSince: string;
 } {
-  const { isClosedOrDone, assignees, issueAuthor, linkedPrs, projectStatus, fallbackUpdatedAt } = params;
+  const {
+    isClosedOrDone,
+    assignees,
+    issueAuthor,
+    issueNumber,
+    linkedPrs,
+    unansweredMentions = [],
+    projectStatus,
+    fallbackUpdatedAt,
+  } = params;
 
   const excludeSelf = (candidates: Array<PersonInfo | null | undefined>, actors: PersonInfo[]) => {
     const actorIds = new Set(actors.map((a) => a.id));
@@ -984,9 +1340,37 @@ function classifyActiveItem(params: {
       requestedBy: [],
       waitingSummary: 'تکمیل‌شده',
       requesterContext: null,
+      activeMentions: [],
       waitingSince: fallbackUpdatedAt,
     };
   }
+
+  const buildMentionClassification = (
+    mentions: ActiveMention[],
+    baseRequesters: Array<PersonInfo | null | undefined>,
+    category: PendingCategory,
+  ) => {
+    const mentionedPeople = dedupePeople(mentions.map((m) => m.mentioned));
+    const mentioners = dedupePeople(mentions.map((m) => m.mentionedBy));
+    const sourceLabel = formatMentionSourceLabel(mentions, issueNumber);
+    const mentionedNames = mentionedPeople.map((p) => p.displayName).join('، ');
+    const mentionerNames = mentioners.map((p) => p.displayName).join('، ');
+    const byPart = mentionerNames ? ` توسط ${mentionerNames}` : '';
+    const requestersWaiting = excludeSelf([...mentioners, ...baseRequesters], mentionedPeople);
+    const latestAt = mentions[0]?.at || fallbackUpdatedAt;
+
+    return {
+      pendingKind: 'mentioned_awaiting_response' as const,
+      pendingCategory: category,
+      waitingOn: mentionedPeople,
+      requestersWaiting,
+      requestedBy: mentioners,
+      waitingSummary: `منشن${byPart} ${sourceLabel} · منتظر پاسخ ${mentionedNames}`,
+      requesterContext: `پس از منشن ${sourceLabel}، منتظر پاسخ ${mentionedNames}`,
+      activeMentions: unansweredMentions,
+      waitingSince: latestAt,
+    };
+  };
 
   const openPrs = linkedPrs.filter((pr) => pr.state === 'OPEN');
   const readyPrs = openPrs.filter((pr) => !pr.isDraft);
@@ -1026,22 +1410,38 @@ function classifyActiveItem(params: {
     const prsAwaitingReview = pendingReviewersByPr.filter((x) => x.stillPending.length > 0);
     if (prsAwaitingReview.length > 0) {
       const reviewers = dedupePeople(prsAwaitingReview.flatMap((x) => x.stillPending));
+      const reviewerIds = new Set(reviewers.map((r) => r.id));
+      const extraMentions = unansweredMentions.filter((m) => !reviewerIds.has(m.mentioned.id));
+      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+      const waitingOn = dedupePeople([...reviewers, ...extraMentioned]);
+
       const primaryPr = prsAwaitingReview[0].pr;
       const prNums = prsAwaitingReview.map((x) => `#${x.pr.number}`).join('، ');
       const authorSuffix = primaryPr.author ? ` از ${primaryPr.author.displayName}` : '';
       const reviewerNames = reviewers.map((r) => r.displayName).join('، ');
+      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
+      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
+      const mentionContextSuffix =
+        extraMentioned.length > 0 ? ` و منتظر پاسخ ${extraMentionedNames} به منشن` : '';
+
       const requestersWaiting = excludeSelf(
-        [...prsAwaitingReview.map((x) => x.pr.author), ...assignees, issueAuthor],
-        reviewers,
+        [
+          ...prsAwaitingReview.map((x) => x.pr.author),
+          ...assignees,
+          issueAuthor,
+          ...extraMentions.map((m) => m.mentionedBy),
+        ],
+        waitingOn,
       );
       return {
         pendingKind: 'code_review',
         pendingCategory: 'code_review',
-        waitingOn: reviewers,
+        waitingOn,
         requestersWaiting,
         requestedBy: [],
-        waitingSummary: `منتظر Code Review روی PR ${prNums}${authorSuffix}`,
-        requesterContext: `PR ${prNums} منتظر Code Review از ${reviewerNames} است`,
+        waitingSummary: `منتظر Code Review روی PR ${prNums}${authorSuffix}${mentionSuffix}`,
+        requesterContext: `PR ${prNums} منتظر Code Review از ${reviewerNames} است${mentionContextSuffix}`,
+        activeMentions: unansweredMentions,
         waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
       };
     }
@@ -1066,19 +1466,44 @@ function classifyActiveItem(params: {
             .map((rev) => rev.reviewer),
         ),
       );
+
+      const authorIds = new Set(authors.map((a) => a.id));
+      const extraMentions = unansweredMentions.filter((m) => !authorIds.has(m.mentioned.id));
+      // If the PR author/assignee explicitly mentioned someone else for input/unblocking, hand focus to the mentioned person
+      if (
+        extraMentions.length > 0 &&
+        extraMentions.some((m) => m.mentionedBy && authorIds.has(m.mentionedBy.id))
+      ) {
+        return buildMentionClassification(
+          extraMentions,
+          [...authors, ...requesters, issueAuthor],
+          'code_review',
+        );
+      }
+
+      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+      const waitingOn = dedupePeople([...authors, ...extraMentioned]);
       const prNums = prsWithChangesRequested.map((pr) => `#${pr.number}`).join('، ');
       const authorNames = authors.map((a) => a.displayName).join('، ');
+      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
       const reqByText =
         requesters.length > 0 ? ` (درخواست ${requesters.map((r) => r.displayName).join('، ')})` : '';
-      const requestersWaiting = excludeSelf([...requesters, issueAuthor], authors);
+      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
+      const requestersWaiting = excludeSelf(
+        [...requesters, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
+        waitingOn,
+      );
       return {
         pendingKind: 'changes_requested',
         pendingCategory: 'implementation',
-        waitingOn: authors,
+        waitingOn,
         requestersWaiting,
         requestedBy: requesters,
-        waitingSummary: `نیاز به اصلاح کد روی PR ${prNums}${reqByText}`,
-        requesterContext: `پس از درخواست اصلاح، منتظر اقدام بعدی ${authorNames} روی PR ${prNums}`,
+        waitingSummary: `نیاز به اصلاح کد روی PR ${prNums}${reqByText}${mentionSuffix}`,
+        requesterContext: `پس از درخواست اصلاح، منتظر اقدام بعدی ${authorNames} روی PR ${prNums}${
+          extraMentioned.length > 0 ? ` و پاسخ ${extraMentionedNames} به منشن` : ''
+        }`,
+        activeMentions: unansweredMentions,
         waitingSince: prsWithChangesRequested[0].updatedAt || fallbackUpdatedAt,
       };
     }
@@ -1103,24 +1528,69 @@ function classifyActiveItem(params: {
             .map((rev) => rev.reviewer),
         ),
       );
+
+      const mergerIds = new Set(mergers.map((m) => m.id));
+      const extraMentions = unansweredMentions.filter((m) => !mergerIds.has(m.mentioned.id));
+      const latestApprovalMs = approvedPrs.reduce((max, pr) => {
+        for (const rev of pr.reviews) {
+          if (rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id) {
+            const ms = new Date(rev.submittedAt).getTime();
+            if (Number.isFinite(ms) && ms > max) max = ms;
+          }
+        }
+        return max;
+      }, 0);
+
+      // If someone mentioned another person AFTER the approval, surface the mention directly
+      const postApprovalMentions = extraMentions.filter(
+        (m) => new Date(m.at).getTime() >= latestApprovalMs,
+      );
+      if (postApprovalMentions.length > 0) {
+        return buildMentionClassification(
+          postApprovalMentions,
+          [...mergers, ...approvers, issueAuthor],
+          'code_review',
+        );
+      }
+
+      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+      const waitingOn = dedupePeople([...mergers, ...extraMentioned]);
       const prNums = approvedPrs.map((pr) => `#${pr.number}`).join('، ');
       const mergerNames = mergers.map((m) => m.displayName).join('، ');
+      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
       const approvedText =
         approvers.length > 0 ? `تایید شده توسط ${approvers.map((a) => a.displayName).join('، ')} · ` : '';
-      const requestersWaiting = excludeSelf([...approvers, issueAuthor], mergers);
+      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
+      const requestersWaiting = excludeSelf(
+        [...approvers, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
+        waitingOn,
+      );
       return {
         pendingKind: 'ready_to_merge',
         pendingCategory: 'code_review',
-        waitingOn: mergers,
+        waitingOn,
         requestersWaiting,
         requestedBy: approvers,
-        waitingSummary: `${approvedText}منتظر Merge توسط ${mergerNames} برای PR ${prNums}`,
-        requesterContext: `پس از Approve، منتظر اقدام بعدی (Merge) از ${mergerNames} روی PR ${prNums}`,
+        waitingSummary: `${approvedText}منتظر Merge توسط ${mergerNames} برای PR ${prNums}${mentionSuffix}`,
+        requesterContext: `پس از Approve، منتظر اقدام بعدی (Merge) از ${mergerNames} روی PR ${prNums}${
+          extraMentioned.length > 0 ? ` و پاسخ ${extraMentionedNames} به منشن` : ''
+        }`,
+        activeMentions: unansweredMentions,
         waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
       };
     }
 
-    // 4. Reviewer left a COMMENTED review / comment after latest commit -> PR author must take next action; reviewer is waiting!
+    // 4. Explicit unanswered @mention in a PR or linked Issue comment -> waiting on the mentioned person(s)
+    if (unansweredMentions.length > 0) {
+      const hasPrMention = unansweredMentions.some((m) => m.source === 'pull_request');
+      return buildMentionClassification(
+        unansweredMentions,
+        [...readyPrs.map((pr) => pr.author), ...assignees, issueAuthor],
+        hasPrMention ? 'code_review' : 'implementation',
+      );
+    }
+
+    // 4b. Reviewer left a COMMENTED review / comment after latest commit -> PR author must take next action; reviewer is waiting!
     const commentedPrs = readyPrs
       .map((pr) => ({ pr, ...getUnansweredCommenters(pr) }))
       .filter((x) => x.commenters.length > 0);
@@ -1143,6 +1613,7 @@ function classifyActiveItem(params: {
         requestedBy: commenters,
         waitingSummary: `کامنت از ${commenterNames} روی PR ${prNums} · منتظر اقدام بعدی ${authorNames}`,
         requesterContext: `پس از ثبت کامنت، منتظر اقدام بعدی ${authorNames} روی PR ${prNums}`,
+        activeMentions: [],
         waitingSince: primary.latestAt || fallbackUpdatedAt,
       };
     }
@@ -1171,6 +1642,7 @@ function classifyActiveItem(params: {
         requestedBy: [],
         waitingSummary: `پاسخ ثبت شده · منتظر ادامه Code Review روی PR #${primaryPr.number}${authorSuffix}`,
         requesterContext: `PR #${primaryPr.number} پس از پاسخ، منتظر ادامه Code Review از ${reviewerNames} است`,
+        activeMentions: [],
         waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
       };
     }
@@ -1191,8 +1663,18 @@ function classifyActiveItem(params: {
       requestedBy: [],
       waitingSummary: `PR #${primaryPr.number}${authorSuffix} آماده بررسی است اما هنوز Reviewer تعیین نشده`,
       requesterContext: `PR #${primaryPr.number} منتظر تعیین Reviewer برای Code Review است`,
+      activeMentions: [],
       waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
     };
+  }
+
+  // Open Issue / Draft PR / Blocked / Backlog with an unanswered @mention in comments -> waiting on mentioned person(s)
+  if (unansweredMentions.length > 0) {
+    return buildMentionClassification(
+      unansweredMentions,
+      [...assignees, ...draftPrs.map((pr) => pr.author), issueAuthor],
+      'implementation',
+    );
   }
 
   if (isBlockedStatus(projectStatus)) {
@@ -1205,6 +1687,7 @@ function classifyActiveItem(params: {
       requestedBy: [],
       waitingSummary: 'مسدود شده (Blocked) · منتظر رفع مانع',
       requesterContext: 'این ایشو در وضعیت مسدود (Blocked) قرار دارد',
+      activeMentions: [],
       waitingSince: fallbackUpdatedAt,
     };
   }
@@ -1231,6 +1714,7 @@ function classifyActiveItem(params: {
       requestedBy: [],
       waitingSummary: draftNote,
       requesterContext: `ایشو منتظر پیاده‌سازی و ارسال PR توسط ${implNames} است`,
+      activeMentions: [],
       waitingSince: draftPrs[0]?.updatedAt || fallbackUpdatedAt,
     };
   }
@@ -1244,6 +1728,7 @@ function classifyActiveItem(params: {
       requestedBy: [],
       waitingSummary: `در صف ${projectStatus} · هنوز به فردی واگذار نشده`,
       requesterContext: `ایشو در صف ${projectStatus} منتظر واگذاری به مسئول پیاده‌سازی است`,
+      activeMentions: [],
       waitingSince: fallbackUpdatedAt,
     };
   }
@@ -1258,6 +1743,7 @@ function classifyActiveItem(params: {
       ? `بدون مسئول پیاده‌سازی · ${projectStatus}`
       : 'ایشو باز است اما هنوز مسئول پیاده‌سازی ندارد',
     requesterContext: 'ایشو باز است و منتظر تعیین مسئول پیاده‌سازی است',
+    activeMentions: [],
     waitingSince: fallbackUpdatedAt,
   };
 }
@@ -1279,7 +1765,7 @@ async function fetchFullPullRequestsByIds(
 ): Promise<Map<string, RawPrNode>> {
   const result = new Map<string, RawPrNode>();
   const uniqueIds = Array.from(new Set(ids)).filter(Boolean);
-  const BATCH_SIZE = 40;
+  const BATCH_SIZE = 25;
 
   for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
     const batch = uniqueIds.slice(i, i + BATCH_SIZE);
@@ -1297,6 +1783,67 @@ async function fetchFullPullRequestsByIds(
   }
 
   return result;
+}
+
+async function resolveUnknownMentionedUsers(
+  token: string,
+  logins: string[],
+  knownUsersByLogin: Map<string, PersonInfo>,
+  tracker?: RateLimitTracker,
+): Promise<void> {
+  const now = Date.now();
+  const toQuery: string[] = [];
+
+  for (const rawLogin of logins) {
+    const login = rawLogin.toLowerCase();
+    if (knownUsersByLogin.has(login)) continue;
+    const cached = userResolutionCache.get(login);
+    if (cached && cached.expiresAt > now) {
+      if (cached.person) knownUsersByLogin.set(login, cached.person);
+      continue;
+    }
+    if (!toQuery.includes(login)) {
+      toQuery.push(login);
+    }
+    if (toQuery.length >= 25) break;
+  }
+
+  if (toQuery.length === 0) return;
+
+  const varDefs = toQuery.map((_, idx) => `$u${idx}: String!`).join(', ');
+  const fields = toQuery
+    .map((_, idx) => `u${idx}: user(login: $u${idx}) { __typename login name avatarUrl }`)
+    .join('\n  ');
+  const query = `query ResolveMentionedUsers(${varDefs}) {\n  ${fields}\n}`;
+  const variables: Record<string, string> = {};
+  toQuery.forEach((login, idx) => {
+    variables[`u${idx}`] = login;
+  });
+
+  try {
+    const data = await githubGraphQL<Record<string, RawUser | null | undefined>>(
+      token,
+      query,
+      variables,
+      tracker,
+    );
+    const expiresAt = Date.now() + USER_RESOLUTION_TTL_MS;
+    for (let idx = 0; idx < toQuery.length; idx += 1) {
+      const login = toQuery[idx];
+      const rawUser = data?.[`u${idx}`];
+      const person = rawUser && !isBotRawUser(rawUser) ? sanitizePerson(rawUser) : null;
+      if (userResolutionCache.size >= MAX_USER_CACHE_ENTRIES) {
+        const oldestKey = userResolutionCache.keys().next().value;
+        if (oldestKey) userResolutionCache.delete(oldestKey);
+      }
+      userResolutionCache.set(login, { person, expiresAt });
+      if (person) {
+        knownUsersByLogin.set(login, person);
+      }
+    }
+  } catch {
+    // Gracefully skip unknown mention resolution on transient GraphQL errors
+  }
 }
 
 async function fetchGitHubProjectStatusUncached(
@@ -1433,6 +1980,94 @@ async function fetchGitHubProjectStatusUncached(
     if (fullPr) allRepoOpenPrs.push(fullPr);
   }
 
+  // Build directory of known project users (by lowercase login) and collect all mentioned logins
+  const knownUsersByLogin = new Map<string, PersonInfo>();
+  const registerRawUser = (raw: RawUser | null | undefined) => {
+    if (!raw?.login || isBotRawUser(raw)) return;
+    const person = sanitizePerson(raw);
+    if (!person) return;
+    const key = raw.login.trim().toLowerCase();
+    const existing = knownUsersByLogin.get(key);
+    // Prefer entry with real displayName/avatar over sparser entry
+    if (!existing || (!existing.avatarUrl && person.avatarUrl)) {
+      knownUsersByLogin.set(key, person);
+    }
+  };
+
+  const mentionedLoginsToResolve = new Set<string>();
+  const collectMentionsFromText = (body: string | null | undefined) => {
+    for (const login of extractMentionedLogins(body)) {
+      mentionedLoginsToResolve.add(login);
+    }
+  };
+
+  for (const item of rawItems) {
+    const content = item.content;
+    if (!content) continue;
+    if (content.__typename === 'Issue') {
+      registerRawUser(content.author);
+      for (const a of content.assignees?.nodes || []) registerRawUser(a);
+      const { status } = extractProjectFields(item);
+      const isClosedOrDone = content.state === 'CLOSED' || isDoneStatus(status);
+      for (const c of content.comments?.nodes || []) {
+        if (!c) continue;
+        registerRawUser(c.author);
+        if (!isClosedOrDone && !isBotRawUser(c.author)) {
+          collectMentionsFromText(c.body);
+        }
+      }
+    } else if (content.__typename === 'PullRequest') {
+      registerRawUser(content.author);
+    } else if (content.__typename === 'DraftIssue') {
+      for (const a of content.assignees?.nodes || []) registerRawUser(a);
+    }
+  }
+
+  for (const prNode of fullPrById.values()) {
+    registerRawUser(prNode.author);
+    for (const a of prNode.assignees?.nodes || []) registerRawUser(a);
+    for (const rr of prNode.reviewRequests?.nodes || []) registerRawUser(rr?.requestedReviewer);
+    for (const r of prNode.latestOpinionatedReviews?.nodes || []) registerRawUser(r?.author);
+    for (const r of prNode.reviews?.nodes || []) {
+      if (!r) continue;
+      registerRawUser(r.author);
+      if (prNode.state === 'OPEN' && r.state !== 'PENDING' && !isBotRawUser(r.author)) {
+        collectMentionsFromText(r.body);
+      }
+    }
+    for (const c of prNode.comments?.nodes || []) {
+      if (!c) continue;
+      registerRawUser(c.author);
+      if (prNode.state === 'OPEN' && !isBotRawUser(c.author)) {
+        collectMentionsFromText(c.body);
+      }
+    }
+    for (const thread of prNode.reviewThreads?.nodes || []) {
+      if (!thread) continue;
+      for (const tc of thread.comments?.nodes || []) {
+        if (!tc) continue;
+        registerRawUser(tc.author);
+        if (prNode.state === 'OPEN' && !thread.isResolved && !isBotRawUser(tc.author)) {
+          collectMentionsFromText(tc.body);
+        }
+      }
+    }
+  }
+
+  if (mentionedLoginsToResolve.size > 0) {
+    await resolveUnknownMentionedUsers(
+      token,
+      Array.from(mentionedLoginsToResolve),
+      knownUsersByLogin,
+      tracker,
+    );
+  }
+
+  const resolveMentionedLogin = (login: string): PersonInfo | null => {
+    const key = login.toLowerCase();
+    return knownUsersByLogin.get(key) || null;
+  };
+
   // Track all project issues (and specifically open project issues)
   const openIssueIdsInProject = new Set<string>();
   const allIssueIdsInProject = new Set<string>();
@@ -1533,12 +2168,28 @@ async function fetchGitHubProjectStatusUncached(
         }
       }
 
+      const linkedOpenFullPrs: RawPrNode[] = [];
+      if (!isClosedOrDone) {
+        for (const pr of linkedPrs) {
+          if (pr.state === 'OPEN') {
+            const fullPr = fullPrById.get(pr.id);
+            if (fullPr) linkedOpenFullPrs.push(fullPr);
+          }
+        }
+      }
+
+      const unansweredMentions = isClosedOrDone
+        ? []
+        : computeUnansweredMentions(content, linkedOpenFullPrs, resolveMentionedLogin);
+
       const issueAuthor = sanitizePerson(content.author);
       const classification = classifyActiveItem({
         isClosedOrDone,
         assignees,
         issueAuthor,
+        issueNumber: content.number,
         linkedPrs,
+        unansweredMentions,
         projectStatus,
         fallbackUpdatedAt: content.updatedAt || item.updatedAt,
       });
@@ -1581,11 +2232,17 @@ async function fetchGitHubProjectStatusUncached(
         (fullPr?.assignees?.nodes || []).map((a) => sanitizePerson(a)),
       );
       const isClosedOrDone = content.state !== 'OPEN' || isDoneStatus(projectStatus);
+      const unansweredMentions =
+        isClosedOrDone || !fullPr
+          ? []
+          : computeUnansweredMentions(null, [fullPr], resolveMentionedLogin);
+
       const classification = classifyActiveItem({
         isClosedOrDone,
         assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
         issueAuthor: normalizedPr.author,
         linkedPrs: [normalizedPr],
+        unansweredMentions,
         projectStatus,
         fallbackUpdatedAt: content.updatedAt || item.updatedAt,
       });
@@ -1619,6 +2276,7 @@ async function fetchGitHubProjectStatusUncached(
         assignees,
         issueAuthor: null,
         linkedPrs: [],
+        unansweredMentions: [],
         projectStatus,
         fallbackUpdatedAt: content.updatedAt || item.updatedAt,
       });
@@ -1654,11 +2312,13 @@ async function fetchGitHubProjectStatusUncached(
     const assignees = dedupePeople(
       (prNode.assignees?.nodes || []).map((a) => sanitizePerson(a)),
     );
+    const unansweredMentions = computeUnansweredMentions(null, [prNode], resolveMentionedLogin);
     const classification = classifyActiveItem({
       isClosedOrDone: false,
       assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
       issueAuthor: normalizedPr.author,
       linkedPrs: [normalizedPr],
+      unansweredMentions,
       projectStatus: normalizedPr.isDraft ? 'Draft PR' : 'Open PR',
       fallbackUpdatedAt: prNode.updatedAt,
     });
@@ -1723,6 +2383,22 @@ async function fetchGitHubProjectStatusUncached(
         if (repo) {
           repo.pendingCount += 1;
           repo.implementationCount += 1;
+        }
+        break;
+      case 'mentioned_awaiting_response':
+        summary.activePending += 1;
+        if (item.pendingCategory === 'code_review') {
+          summary.codeReviewPending += 1;
+          if (repo) {
+            repo.pendingCount += 1;
+            repo.reviewCount += 1;
+          }
+        } else {
+          summary.implementationPending += 1;
+          if (repo) {
+            repo.pendingCount += 1;
+            repo.implementationCount += 1;
+          }
         }
         break;
       case 'code_review':

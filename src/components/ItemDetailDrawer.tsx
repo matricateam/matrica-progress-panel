@@ -157,17 +157,56 @@ export function ItemDetailDrawer({ item, onClose }: ItemDetailDrawerProps) {
                     className={`pt-2 text-xs ${
                       item.pendingKind === 'ready_to_merge'
                         ? 'text-emerald-700 dark:text-emerald-400'
-                        : item.pendingKind === 'commented_awaiting_author'
-                          ? 'text-blue-700 dark:text-blue-400'
-                          : 'text-rose-700 dark:text-rose-400'
+                        : item.pendingKind === 'mentioned_awaiting_response'
+                          ? 'text-violet-700 dark:text-violet-400'
+                          : item.pendingKind === 'commented_awaiting_author'
+                            ? 'text-blue-700 dark:text-blue-400'
+                            : 'text-rose-700 dark:text-rose-400'
                     }`}
                   >
                     {item.pendingKind === 'ready_to_merge'
                       ? 'تایید (Approve) توسط: '
-                      : item.pendingKind === 'commented_awaiting_author'
-                        ? 'کامنت / بازخورد توسط: '
-                        : 'درخواست اصلاح توسط: '}
+                      : item.pendingKind === 'mentioned_awaiting_response'
+                        ? 'منشن توسط: '
+                        : item.pendingKind === 'commented_awaiting_author'
+                          ? 'کامنت / بازخورد توسط: '
+                          : 'درخواست اصلاح توسط: '}
                     {item.requestedBy.map((p) => p.displayName).join('، ')}
+                  </div>
+                )}
+
+                {item.activeMentions && item.activeMentions.length > 0 && (
+                  <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800/70 space-y-2">
+                    <div className="text-xs font-semibold text-violet-700 dark:text-violet-400">
+                      منشن‌های بی‌پاسخ در کامنت ({item.activeMentions.length})
+                    </div>
+                    <ul className="space-y-1.5">
+                      {item.activeMentions.map((m, idx) => (
+                        <li
+                          key={`${m.mentioned.id}-${m.at}-${idx}`}
+                          className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-medium text-slate-900 dark:text-slate-100">
+                              {m.mentioned.displayName}
+                            </span>
+                            {m.mentionedBy && (
+                              <span> توسط {m.mentionedBy.displayName}</span>
+                            )}
+                            <span className="text-slate-400 dark:text-slate-500">
+                              {' '}
+                              ({m.source === 'pull_request' && m.prNumber
+                                ? `کامنت PR #${m.prNumber}`
+                                : 'کامنت ایشو'}
+                              )
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                            {formatRelativePersianTime(m.at)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
               </div>

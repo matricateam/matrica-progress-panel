@@ -23,12 +23,17 @@ interface WaitingGroup {
 }
 
 function getRoleNoteForPerson(item: TrackedItem, personId: string): string {
+  const isMentioner = Boolean(
+    item.activeMentions?.some((m) => m.mentionedBy?.id === personId),
+  );
   const isReviewerWhoActed = item.requestedBy.some((p) => p.id === personId);
   if (isReviewerWhoActed) {
     if (item.pendingKind === 'ready_to_merge') return 'شما Approve کردید';
     if (item.pendingKind === 'changes_requested') return 'شما درخواست اصلاح دادید';
     if (item.pendingKind === 'commented_awaiting_author') return 'شما کامنت گذاشتید';
+    if (item.pendingKind === 'mentioned_awaiting_response') return 'شما منشن کردید';
   }
+  if (isMentioner) return 'شما منشن کردید';
   const openPr = item.linkedPrs.find((p) => p.state === 'OPEN');
   if (openPr?.author?.id === personId) return `PR #${openPr.number} شما`;
   if (item.assignees.some((a) => a.id === personId)) return 'ایشوی شما';
@@ -179,10 +184,12 @@ export function WaitingForView({
       }
 
       const actedAsReviewer =
-        item.requestedBy.some((r) => r.id === requester.id) &&
-        (item.pendingKind === 'ready_to_merge' ||
-          item.pendingKind === 'changes_requested' ||
-          item.pendingKind === 'commented_awaiting_author');
+        (item.requestedBy.some((r) => r.id === requester.id) &&
+          (item.pendingKind === 'ready_to_merge' ||
+            item.pendingKind === 'changes_requested' ||
+            item.pendingKind === 'commented_awaiting_author' ||
+            item.pendingKind === 'mentioned_awaiting_response')) ||
+        Boolean(item.activeMentions?.some((m) => m.mentionedBy?.id === requester.id));
 
       if (actedAsReviewer) {
         group.reviewedWaitingOnAuthor.push(item);
@@ -250,7 +257,7 @@ export function WaitingForView({
                     {hasBoth && <span aria-hidden="true">·</span>}
                     {group.reviewedWaitingOnAuthor.length > 0 && (
                       <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                        {group.reviewedWaitingOnAuthor.length} مورد پس از کامنت / Approve منتظر ایجادکننده PR
+                        {group.reviewedWaitingOnAuthor.length} مورد پس از کامنت، منشن یا Approve منتظر اقدام بعدی
                       </span>
                     )}
                   </div>
@@ -298,7 +305,7 @@ export function WaitingForView({
               >
                 {hasBoth && (
                   <div className="px-5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
-                    پس از کامنت یا Approve منتظر اقدام بعدی ایجادکننده PR ({group.reviewedWaitingOnAuthor.length})
+                    پس از کامنت، منشن یا Approve منتظر اقدام بعدی ({group.reviewedWaitingOnAuthor.length})
                   </div>
                 )}
                 <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">

@@ -26,6 +26,12 @@ export const PENDING_KIND_META: Record<PendingKind, PendingKindMeta> = {
     textClass: 'text-orange-700 dark:text-orange-400',
     description: 'ریویور روی PR کامنت ثبت کرده و منتظر اقدام بعدی ایجادکننده PR است.',
   },
+  mentioned_awaiting_response: {
+    label: 'منتظر پاسخ به منشن',
+    shortLabel: 'منشن شده',
+    textClass: 'text-violet-700 dark:text-violet-400',
+    description: 'در کامنت ایشو یا PR فردی منشن شده و هنوز پاسخی ثبت نکرده است.',
+  },
   implementation: {
     label: 'منتظر پیاده‌سازی',
     shortLabel: 'پیاده‌سازی',

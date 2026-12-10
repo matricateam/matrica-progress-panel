@@ -645,7 +645,11 @@ export default function App() {
             item.pendingKind !== 'implementation' &&
             item.pendingKind !== 'changes_requested' &&
             item.pendingKind !== 'commented_awaiting_author' &&
-            item.pendingKind !== 'unassigned_implementation'
+            item.pendingKind !== 'unassigned_implementation' &&
+            !(
+              item.pendingKind === 'mentioned_awaiting_response' &&
+              item.pendingCategory === 'implementation'
+            )
           ) {
             return false;
           }
@@ -653,7 +657,11 @@ export default function App() {
           if (
             item.pendingKind !== 'code_review' &&
             item.pendingKind !== 'ready_to_merge' &&
-            item.pendingKind !== 'unassigned_review'
+            item.pendingKind !== 'unassigned_review' &&
+            !(
+              item.pendingKind === 'mentioned_awaiting_response' &&
+              item.pendingCategory === 'code_review'
+            )
           ) {
             return false;
           }
