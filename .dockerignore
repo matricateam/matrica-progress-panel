@@ -8,9 +8,6 @@ coverage
 .env.*
 *.log
 .DS_Store
-.wrangler
-worker.ts
-wrangler.jsonc
 Dockerfile
 docker-compose.yml
 .dockerignore
