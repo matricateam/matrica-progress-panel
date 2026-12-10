@@ -1184,7 +1184,12 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
   const requestedReviewers = dedupePeople(
     (raw.reviewRequests?.nodes || []).map((n) => sanitizePerson(n?.requestedReviewer)),
   );
+  const requestedReviewerIds = new Set(requestedReviewers.map((r) => r.id));
   const prAuthor = sanitizePerson(raw.author);
+
+  const lastCommitNode = raw.commits?.nodes?.[0]?.commit;
+  const latestCommitAt = lastCommitNode?.pushedDate || lastCommitNode?.committedDate || null;
+  const latestCommitMs = latestCommitAt ? new Date(latestCommitAt).getTime() : 0;
 
   // Merge latest opinionated reviews + full reviews (including COMMENTED) + PR comments
   const latestByReviewer = new Map<string, PrReviewSummary>();
@@ -1215,16 +1220,26 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
 
   for (const r of raw.reviews?.nodes || []) {
     if (!r || r.state === 'PENDING') continue;
-    recordActivity(sanitizePerson(r.author), r.state, r.submittedAt || r.createdAt);
+    const reviewer = sanitizePerson(r.author);
+    // In GitHub, submitting a formal review removes the user from reviewRequests.
+    // If they are still in reviewRequests, any formal review in history is from a prior round before re-request.
+    if (reviewer && requestedReviewerIds.has(reviewer.id)) continue;
+    recordActivity(reviewer, r.state, r.submittedAt || r.createdAt);
   }
   for (const r of raw.latestOpinionatedReviews?.nodes || []) {
     if (!r) continue;
-    recordActivity(sanitizePerson(r.author), r.state, r.submittedAt);
+    const reviewer = sanitizePerson(r.author);
+    if (reviewer && requestedReviewerIds.has(reviewer.id)) continue;
+    recordActivity(reviewer, r.state, r.submittedAt);
   }
   for (const c of raw.comments?.nodes || []) {
     if (!c || isBotRawUser(c.author)) continue;
     const commenter = sanitizePerson(c.author);
     if (!commenter) continue;
+    if (requestedReviewerIds.has(commenter.id)) {
+      const commentMs = new Date(c.createdAt).getTime();
+      if (!latestCommitMs || commentMs < latestCommitMs) continue;
+    }
     // Only record conversation comment if reviewer doesn't already have a newer formal review
     recordActivity(commenter, 'COMMENTED', c.createdAt);
   }
@@ -1234,6 +1249,10 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
       if (!tc || isBotRawUser(tc.author)) continue;
       const commenter = sanitizePerson(tc.author);
       if (!commenter) continue;
+      if (requestedReviewerIds.has(commenter.id)) {
+        const commentMs = new Date(tc.createdAt).getTime();
+        if (!latestCommitMs || commentMs < latestCommitMs) continue;
+      }
       recordActivity(commenter, 'COMMENTED', tc.createdAt);
     }
   }
@@ -1241,9 +1260,6 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
   const reviews = Array.from(latestByReviewer.values()).sort(
     (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime(),
   );
-
-  const lastCommitNode = raw.commits?.nodes?.[0]?.commit;
-  const latestCommitAt = lastCommitNode?.pushedDate || lastCommitNode?.committedDate || null;
 
   return {
     id: raw.id,

@@ -301,70 +301,76 @@ export function ItemDetailDrawer({ item, onClose }: ItemDetailDrawerProps) {
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-b border-slate-200 dark:border-slate-800">
-                    {item.linkedPrs.map((pr) => (
-                      <div key={pr.id} className="py-3.5 space-y-2">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-                              <GitPullRequest className="w-4 h-4 text-slate-500 shrink-0" />
-                              <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums">
-                                #{pr.number}
-                              </span>
-                              <span className="truncate">{pr.title}</span>
+                    {item.linkedPrs.map((pr) => {
+                      const requestedReviewerIds = new Set(pr.requestedReviewers.map((r) => r.id));
+                      const visibleReviews = pr.reviews.filter(
+                        (rev) => !rev.reviewer || !requestedReviewerIds.has(rev.reviewer.id),
+                      );
+                      return (
+                        <div key={pr.id} className="py-3.5 space-y-2">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+                                <GitPullRequest className="w-4 h-4 text-slate-500 shrink-0" />
+                                <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums">
+                                  #{pr.number}
+                                </span>
+                                <span className="truncate">{pr.title}</span>
+                              </div>
+                              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-1">
+                                <span>{pr.isDraft ? 'پیش‌نویس (Draft)' : pr.state}</span>
+                                {pr.author && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>نویسنده: {pr.author.displayName}</span>
+                                  </>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-1">
-                              <span>{pr.isDraft ? 'پیش‌نویس (Draft)' : pr.state}</span>
-                              {pr.author && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>نویسنده: {pr.author.displayName}</span>
-                                </>
-                              )}
-                            </div>
+                            {isSafeExternalUrl(pr.url) && (
+                              <a
+                                href={pr.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
+                                aria-label={`باز کردن PR #${pr.number}`}
+                              >
+                                <ArrowUpLeft className="w-4 h-4" />
+                              </a>
+                            )}
                           </div>
-                          {isSafeExternalUrl(pr.url) && (
-                            <a
-                              href={pr.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
-                              aria-label={`باز کردن PR #${pr.number}`}
-                            >
-                              <ArrowUpLeft className="w-4 h-4" />
-                            </a>
+
+                          {pr.requestedReviewers.length > 0 && (
+                            <div className="text-xs text-amber-700 dark:text-amber-400">
+                              در انتظار ریویو از:{' '}
+                              {pr.requestedReviewers.map((r) => r.displayName).join('، ')}
+                            </div>
+                          )}
+
+                          {visibleReviews.length > 0 && (
+                            <ul className="space-y-1 pt-1">
+                              {visibleReviews.map((rev, i) => {
+                                const st = reviewStateLabel(rev.state);
+                                return (
+                                  <li
+                                    key={`${pr.id}-rev-${i}`}
+                                    className="flex items-center justify-between text-xs"
+                                  >
+                                    <span className="text-slate-700 dark:text-slate-300">
+                                      {rev.reviewer?.displayName || 'کاربر'}
+                                    </span>
+                                    <span className={`font-medium inline-flex items-center gap-1 ${st.colorClass}`}>
+                                      {rev.state === 'APPROVED' && <Check className="w-3 h-3" />}
+                                      {st.label}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
                           )}
                         </div>
-
-                        {pr.requestedReviewers.length > 0 && (
-                          <div className="text-xs text-amber-700 dark:text-amber-400">
-                            در انتظار ریویو از:{' '}
-                            {pr.requestedReviewers.map((r) => r.displayName).join('، ')}
-                          </div>
-                        )}
-
-                        {pr.reviews.length > 0 && (
-                          <ul className="space-y-1 pt-1">
-                            {pr.reviews.map((rev, i) => {
-                              const st = reviewStateLabel(rev.state);
-                              return (
-                                <li
-                                  key={`${pr.id}-rev-${i}`}
-                                  className="flex items-center justify-between text-xs"
-                                >
-                                  <span className="text-slate-700 dark:text-slate-300">
-                                    {rev.reviewer?.displayName || 'کاربر'}
-                                  </span>
-                                  <span className={`font-medium inline-flex items-center gap-1 ${st.colorClass}`}>
-                                    {rev.state === 'APPROVED' && <Check className="w-3 h-3" />}
-                                    {st.label}
-                                  </span>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
