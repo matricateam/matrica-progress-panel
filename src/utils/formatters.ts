@@ -1,0 +1,123 @@
+import type { PendingKind } from '../types';
+
+export interface PendingKindMeta {
+  label: string;
+  shortLabel: string;
+  textClass: string;
+  description: string;
+}
+
+export const PENDING_KIND_META: Record<PendingKind, PendingKindMeta> = {
+  code_review: {
+    label: 'منتظر Code Review',
+    shortLabel: 'Code Review',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    description: 'PR آماده بررسی است و منتظر تایید یا نظر ریویوئر است.',
+  },
+  changes_requested: {
+    label: 'نیاز به اصلاح کد',
+    shortLabel: 'اصلاح کد',
+    textClass: 'text-rose-700 dark:text-rose-400',
+    description: 'در Code Review درخواست تغییر ثبت شده و منتظر اصلاح توسعه‌دهنده است.',
+  },
+  commented_awaiting_author: {
+    label: 'منتظر اقدام پس از کامنت',
+    shortLabel: 'پاسخ به کامنت',
+    textClass: 'text-orange-700 dark:text-orange-400',
+    description: 'ریویور روی PR کامنت ثبت کرده و منتظر اقدام بعدی ایجادکننده PR است.',
+  },
+  implementation: {
+    label: 'منتظر پیاده‌سازی',
+    shortLabel: 'پیاده‌سازی',
+    textClass: 'text-blue-700 dark:text-blue-400',
+    description: 'ایشو به توسعه‌دهنده واگذار شده و هنوز PR آماده بررسی ارسال نشده است.',
+  },
+  ready_to_merge: {
+    label: 'آماده Merge',
+    shortLabel: 'آماده Merge',
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    description: 'PR تایید شده و منتظر Merge نهایی است.',
+  },
+  unassigned_implementation: {
+    label: 'بدون مسئول پیاده‌سازی',
+    shortLabel: 'بدون مسئول',
+    textClass: 'text-slate-600 dark:text-slate-400',
+    description: 'ایشو باز است اما هیچ شخصی به آن Assign نشده است.',
+  },
+  unassigned_review: {
+    label: 'نیاز به تعیین Reviewer',
+    shortLabel: 'بدون Reviewer',
+    textClass: 'text-amber-800 dark:text-amber-300',
+    description: 'PR باز و آماده بررسی است اما هنوز ریویوئری درخواست نشده است.',
+  },
+  blocked: {
+    label: 'مسدود (Blocked)',
+    shortLabel: 'مسدود',
+    textClass: 'text-rose-600 dark:text-rose-400',
+    description: 'این مورد در برد پروژه در وضعیت Blocked قرار دارد.',
+  },
+  backlog: {
+    label: 'بک‌لاگ',
+    shortLabel: 'بک‌لاگ',
+    textClass: 'text-slate-500 dark:text-slate-400',
+    description: 'در صف بک‌لاگ قرار دارد و هنوز برای پیاده‌سازی واگذار نشده است.',
+  },
+  completed: {
+    label: 'تکمیل‌شده',
+    shortLabel: 'تکمیل‌شده',
+    textClass: 'text-slate-500 dark:text-slate-500',
+    description: 'ایشو یا PR بسته و تکمیل شده است.',
+  },
+};
+
+export function formatRelativePersianTime(isoDate: string): string {
+  const ts = new Date(isoDate).getTime();
+  if (Number.isNaN(ts)) return '—';
+  const diffMs = Math.max(0, Date.now() - ts);
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 1) return 'هم‌اکنون';
+  if (minutes < 60) return `${minutes} دقیقه پیش`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} ساعت پیش`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} روز پیش`;
+  const months = Math.floor(days / 30);
+  return `${months} ماه پیش`;
+}
+
+export function formatShortDuration(isoDate: string): string {
+  const ts = new Date(isoDate).getTime();
+  if (Number.isNaN(ts)) return '—';
+  const diffMs = Math.max(0, Date.now() - ts);
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) return `${Math.max(1, minutes)}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+export function formatClockTime(isoDate: string): string {
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleTimeString('fa-IR', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function isSafeExternalUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function getWaitingAgeHours(isoDate: string): number {
+  const ts = new Date(isoDate).getTime();
+  if (Number.isNaN(ts)) return 0;
+  return Math.max(0, (Date.now() - ts) / 3_600_000);
+}

@@ -1,0 +1,113 @@
+export interface PersonInfo {
+  id: string;
+  displayName: string;
+  handle: string | null;
+  avatarUrl: string | null;
+  isTeam?: boolean;
+}
+
+export type PendingKind =
+  | 'implementation'
+  | 'changes_requested'
+  | 'commented_awaiting_author'
+  | 'code_review'
+  | 'ready_to_merge'
+  | 'unassigned_implementation'
+  | 'unassigned_review'
+  | 'blocked'
+  | 'backlog'
+  | 'completed';
+
+export type PendingCategory = 'implementation' | 'code_review' | 'backlog' | 'completed';
+
+export interface PrReviewSummary {
+  state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING' | string;
+  submittedAt: string;
+  reviewer: PersonInfo | null;
+}
+
+export interface LinkedPullRequest {
+  id: string;
+  number: number;
+  title: string;
+  url: string | null;
+  repoName: string | null;
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  isDraft: boolean;
+  reviewDecision: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
+  author: PersonInfo | null;
+  requestedReviewers: PersonInfo[];
+  reviews: PrReviewSummary[];
+  latestCommitAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectRepo {
+  id: string;
+  name: string;
+  url: string | null;
+  description: string | null;
+  primaryLanguage: { name: string; color: string | null } | null;
+  pendingCount: number;
+  implementationCount: number;
+  reviewCount: number;
+  unassignedCount: number;
+  backlogCount: number;
+  completedCount: number;
+}
+
+export interface TrackedItem {
+  id: string;
+  kind: 'issue' | 'pull_request' | 'draft';
+  number: number | null;
+  title: string;
+  url: string | null;
+  repoId: string;
+  repoName: string;
+  projectStatus: string | null;
+  priority: string | null;
+  labels: Array<{ name: string; color: string }>;
+  assignees: PersonInfo[];
+  author: PersonInfo | null;
+  linkedPrs: LinkedPullRequest[];
+  pendingKind: PendingKind;
+  pendingCategory: PendingCategory;
+  waitingOn: PersonInfo[];
+  requestersWaiting: PersonInfo[];
+  requestedBy: PersonInfo[];
+  waitingSummary: string;
+  requesterContext: string | null;
+  createdAt: string;
+  updatedAt: string;
+  waitingSince: string;
+}
+
+export interface ProjectSummary {
+  totalPending: number;
+  activePending: number;
+  implementationPending: number;
+  changesRequested: number;
+  codeReviewPending: number;
+  readyToMerge: number;
+  unassignedPending: number;
+  backlogCount: number;
+  blockedCount: number;
+  completedCount: number;
+}
+
+export interface ProjectStatusResponse {
+  projectTitle: string;
+  projectUrl: string | null;
+  fetchedAt: string;
+  authMode: 'token' | 'oauth';
+  repositories: ProjectRepo[];
+  items: TrackedItem[];
+  summary: ProjectSummary;
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  authMode: 'token' | 'oauth' | 'none';
+  oauthConfigured: boolean;
+}
