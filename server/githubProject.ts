@@ -550,16 +550,37 @@ async function githubGraphQL<T>(
   variables: Record<string, unknown>,
   tracker?: RateLimitTracker,
 ): Promise<T> {
-  const response = await fetch(GITHUB_GRAPHQL_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'riton-hackathon-pending-dashboard',
-    },
-    body: JSON.stringify({ query, variables }),
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25_000);
+  let response: Response;
+  try {
+    response = await fetch(GITHUB_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'riton-hackathon-pending-dashboard',
+      },
+      body: JSON.stringify({ query, variables }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new GitHubProjectError(
+        'API_ERROR',
+        'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
+        504,
+      );
+    }
+    throw new GitHubProjectError(
+      'API_ERROR',
+      'خطا در برقراری ارتباط با سرور گیتهاب.',
+      502,
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   const remainingHeader = response.headers.get('x-ratelimit-remaining');
   const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset'));
@@ -599,10 +620,23 @@ async function githubGraphQL<T>(
     );
   }
 
-  const payload = (await response.json()) as {
+  const rawText = await response.text();
+  let payload: {
     data?: T;
     errors?: Array<{ message: string; type?: string }>;
   };
+  try {
+    payload = JSON.parse(rawText) as {
+      data?: T;
+      errors?: Array<{ message: string; type?: string }>;
+    };
+  } catch {
+    throw new GitHubProjectError(
+      'API_ERROR',
+      `پاسخ نامعتبر از سرور گیتهاب دریافت شد (کد ${response.status}).`,
+      response.status >= 500 ? response.status : 502,
+    );
+  }
 
   const rateLimitedError = payload.errors?.find(
     (err) => err.type === 'RATE_LIMITED' || /rate limit/i.test(err.message || ''),
