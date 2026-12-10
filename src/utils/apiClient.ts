@@ -6,7 +6,7 @@ export class NonJsonResponseError extends Error {
     const message = isHtml
       ? status >= 500
         ? `خطای سرور (کد ${status}). لطفاً چند لحظه دیگر دوباره تلاش کنید.`
-        : `سرور به درخواست API پاسخ JSON برنگرداند (کد ${status}). مطمئن شوید بخش سرور یا Cloudflare Functions فعال است.`
+        : `سرور به درخواست API پاسخ JSON برنگرداند (کد ${status}). مطمئن شوید سرویس پنل در حال اجراست.`
       : `پاسخ نامعتبر از سرور دریافت شد (کد ${status}).`;
     super(message);
     this.name = 'NonJsonResponseError';
