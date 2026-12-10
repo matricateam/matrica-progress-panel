@@ -3,7 +3,6 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import express from 'express';
 import cookieParser from 'cookie-parser';
-import { createServer as createViteServer } from 'vite';
 import {
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
@@ -68,6 +67,10 @@ function isOAuthConfigured(): boolean {
       (process.env['GITHUB_CLIENT_SECRET'] || '').trim(),
   );
 }
+
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
 
 app.get('/api/auth/status', (req, res) => {
   const { token, authMode } = resolveAuth(req);
@@ -209,6 +212,7 @@ app.get('/api/project-status', async (req, res) => {
 async function startServer() {
   const port = Number(process.env['PORT'] || 3000);
   if (process.env['NODE_ENV'] !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -221,9 +225,15 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
-  app.listen(port, '0.0.0.0', () => {
+  const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${port}`);
   });
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer();

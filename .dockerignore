@@ -1,0 +1,16 @@
+node_modules
+dist
+build
+coverage
+.git
+.gitignore
+.env
+.env.*
+*.log
+.DS_Store
+.wrangler
+worker.ts
+wrangler.jsonc
+Dockerfile
+docker-compose.yml
+.dockerignore
