@@ -8,13 +8,19 @@ import {
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
+import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
 
 interface AllItemsTableViewProps {
   items: TrackedItem[];
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
 }
 
-export function AllItemsTableView({ items, onSelectItem }: AllItemsTableViewProps) {
+export function AllItemsTableView({
+  items,
+  onSelectItem,
+  onSelectItemById,
+}: AllItemsTableViewProps) {
   return (
     <div className="space-y-3">
       <div className="px-1 text-xs text-slate-500 dark:text-slate-400">
@@ -31,6 +37,7 @@ export function AllItemsTableView({ items, onSelectItem }: AllItemsTableViewProp
                 <th className="py-3 px-4 font-semibold whitespace-nowrap">نوع انتظار</th>
                 <th className="py-3 px-4 font-semibold whitespace-nowrap">منتظر اقدام چه کسی</th>
                 <th className="py-3 px-4 font-semibold whitespace-nowrap">چه کسی منتظر است</th>
+                <th className="py-3 px-4 font-semibold whitespace-nowrap">پیش‌نیازها</th>
                 <th className="py-3 px-4 font-semibold whitespace-nowrap">PR مرتبط</th>
                 <th className="py-3 px-4 font-semibold whitespace-nowrap text-left">مدت انتظار</th>
                 <th className="py-3 px-3 font-semibold whitespace-nowrap w-10" aria-label="لینک" />
@@ -114,6 +121,15 @@ export function AllItemsTableView({ items, onSelectItem }: AllItemsTableViewProp
                       ) : (
                         <span className="text-xs text-slate-400">—</span>
                       )}
+                    </td>
+
+                    <td className="py-3 px-4">
+                      <TaskPrerequisitesInline
+                        prerequisites={item.prerequisites}
+                        currentRepoName={item.repoName}
+                        variant="table"
+                        onInspectLinkedItem={onSelectItemById}
+                      />
                     </td>
 
                     <td className="py-3 px-4 whitespace-nowrap">

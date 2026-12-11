@@ -8,10 +8,12 @@ import {
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
+import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
 
 interface WaitingForViewProps {
   items: TrackedItem[];
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
   onFocusPerson: (personId: string) => void;
   selectedPersonId: string | null;
 }
@@ -45,10 +47,12 @@ function WaitingItemRow({
   item,
   personId,
   onSelectItem,
+  onSelectItemById,
 }: {
   item: TrackedItem;
   personId: string;
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
 }) {
   const meta = PENDING_KIND_META[item.pendingKind];
   const openPr = item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
@@ -117,6 +121,12 @@ function WaitingItemRow({
               </>
             )}
           </div>
+
+          <TaskPrerequisitesInline
+            prerequisites={item.prerequisites}
+            currentRepoName={item.repoName}
+            onInspectLinkedItem={onSelectItemById}
+          />
         </div>
 
         <div className="flex items-center gap-4 shrink-0">
@@ -162,6 +172,7 @@ function WaitingItemRow({
 export function WaitingForView({
   items,
   onSelectItem,
+  onSelectItemById,
   onFocusPerson,
   selectedPersonId,
 }: WaitingForViewProps) {
@@ -289,6 +300,7 @@ export function WaitingForView({
                       item={item}
                       personId={group.person.id}
                       onSelectItem={onSelectItem}
+                      onSelectItemById={onSelectItemById}
                     />
                   ))}
                 </ul>
@@ -315,6 +327,7 @@ export function WaitingForView({
                       item={item}
                       personId={group.person.id}
                       onSelectItem={onSelectItem}
+                      onSelectItemById={onSelectItemById}
                     />
                   ))}
                 </ul>

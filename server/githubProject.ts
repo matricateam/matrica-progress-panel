@@ -7,8 +7,16 @@ import type {
   PrReviewSummary,
   ProjectRepo,
   ProjectStatusResponse,
+  TaskPrerequisite,
   TrackedItem,
 } from '../src/types.ts';
+import {
+  extractLinkedIssuesFromPrText,
+  extractLinkedPrsFromIssueText,
+  extractPrerequisitesFromText,
+  type ExtractedRawPrerequisite,
+  type ParsedGitHubRef,
+} from './dependencyParser.ts';
 
 const GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql';
 const TARGET_PROJECT_TITLE = 'Riton Hackathon ID 2026';
@@ -39,16 +47,37 @@ interface ResolvedUserCacheEntry {
   expiresAt: number;
 }
 
+interface ResolvedExternalRefCacheEntry {
+  ref: ResolvedExternalRef | null;
+  expiresAt: number;
+}
+
+interface ResolvedExternalRef {
+  id: string;
+  kind: 'issue' | 'pull_request';
+  number: number;
+  title: string;
+  url: string | null;
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  repoName: string;
+  nameWithOwner: string;
+}
+
+const EXTERNAL_REF_TTL_MS = 5 * 60 * 1000;
+const MAX_EXTERNAL_REF_CACHE_ENTRIES = 300;
+
 const globalCache = globalThis as typeof globalThis & {
   __githubProjectCache?: Map<string, CacheEntry>;
   __githubProjectDiscoveryCache?: Map<string, ProjectCacheEntry>;
   __githubProjectInFlight?: Map<string, Promise<ProjectStatusResponse>>;
   __githubUserResolutionCache?: Map<string, ResolvedUserCacheEntry>;
+  __githubExternalRefCache?: Map<string, ResolvedExternalRefCacheEntry>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
 const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
 const inFlightRequests = (globalCache.__githubProjectInFlight ??= new Map());
 const userResolutionCache = (globalCache.__githubUserResolutionCache ??= new Map());
+const externalRefCache = (globalCache.__githubExternalRefCache ??= new Map());
 
 export class GitHubProjectError extends Error {
   code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'PROJECT_NOT_FOUND' | 'RATE_LIMITED' | 'API_ERROR';
@@ -80,6 +109,7 @@ interface RawUser {
 interface RawRepoBase {
   id: string;
   name: string;
+  nameWithOwner?: string | null;
   url?: string | null;
   description?: string | null;
   primaryLanguage?: { name: string; color?: string | null } | null;
@@ -106,6 +136,9 @@ interface RawCommentNode {
 }
 
 interface RawPrNode extends RawPrStub {
+  body?: string | null;
+  baseRefName?: string | null;
+  headRefName?: string | null;
   reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
   assignees?: { nodes?: Array<RawUser | null> | null } | null;
   reviewRequests?: {
@@ -162,6 +195,7 @@ interface RawIssueNode {
   id: string;
   number: number;
   title: string;
+  body?: string | null;
   url?: string | null;
   state: 'OPEN' | 'CLOSED';
   createdAt: string;
@@ -185,6 +219,7 @@ interface RawDraftNode {
   __typename: 'DraftIssue';
   id: string;
   title: string;
+  body?: string | null;
   createdAt: string;
   updatedAt: string;
   assignees?: { nodes?: Array<RawUser | null> | null } | null;
@@ -821,6 +856,7 @@ fragment PrStubFields on PullRequest {
   repository {
     id
     name
+    nameWithOwner
     url
     description
     primaryLanguage {
@@ -836,9 +872,12 @@ fragment PrFields on PullRequest {
   id
   number
   title
+  body
   url
   state
   isDraft
+  baseRefName
+  headRefName
   reviewDecision
   createdAt
   updatedAt
@@ -861,6 +900,7 @@ fragment PrFields on PullRequest {
   repository {
     id
     name
+    nameWithOwner
     url
     description
     primaryLanguage {
@@ -989,6 +1029,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
         nodes {
           id
           name
+          nameWithOwner
           url
           description
           primaryLanguage {
@@ -1038,6 +1079,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
               id
               number
               title
+              body
               url
               state
               createdAt
@@ -1053,6 +1095,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
               repository {
                 id
                 name
+                nameWithOwner
                 url
                 description
                 primaryLanguage {
@@ -1125,6 +1168,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
             ... on DraftIssue {
               id
               title
+              body
               createdAt
               updatedAt
               assignees(first: 8) {
@@ -1279,12 +1323,17 @@ function normalizePr(raw: RawPrNode): LinkedPullRequest {
   };
 }
 
+const DEPENDENCY_PROJECT_FIELD_REGEX =
+  /^(dependenc(?:y|ies)|blocked\s*by|pre-?requisite(?:s)?|prereq(?:s)?|blocker(?:s)?|پیش[\s‌]?نیاز(?:ها)?|وابستگی(?:‌ها|ها)?|بلاکر(?:ها)?)$/i;
+
 function extractProjectFields(item: RawProjectItemNode): {
   status: string | null;
   priority: string | null;
+  dependencyFieldValues: string[];
 } {
   let status: string | null = null;
   let priority: string | null = null;
+  const dependencyFieldValues: string[] = [];
 
   for (const fv of item.fieldValues?.nodes || []) {
     if (!fv) continue;
@@ -1295,9 +1344,11 @@ function extractProjectFields(item: RawProjectItemNode): {
       status = val;
     } else if (fieldName === 'priority' || fieldName === 'اولویت') {
       priority = val;
+    } else if (DEPENDENCY_PROJECT_FIELD_REGEX.test(fieldName)) {
+      dependencyFieldValues.push(val);
     }
   }
-  return { status, priority };
+  return { status, priority, dependencyFieldValues };
 }
 
 function isDoneStatus(status: string | null): boolean {
@@ -1896,6 +1947,333 @@ async function resolveUnknownMentionedUsers(
   }
 }
 
+interface RawBlockedByIssueNode {
+  id: string;
+  number: number;
+  title: string;
+  url?: string | null;
+  state: 'OPEN' | 'CLOSED';
+  repository?: {
+    id: string;
+    name: string;
+    nameWithOwner?: string | null;
+  } | null;
+}
+
+const FETCH_NATIVE_BLOCKED_BY_QUERY = `
+query FetchIssueBlockedBy($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    __typename
+    ... on Issue {
+      id
+      blockedBy(first: 10) {
+        nodes {
+          id
+          number
+          title
+          url
+          state
+          repository {
+            id
+            name
+            nameWithOwner
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+async function fetchNativeBlockedBy(
+  token: string,
+  issueIds: string[],
+  tracker?: RateLimitTracker,
+): Promise<Map<string, RawBlockedByIssueNode[]>> {
+  const result = new Map<string, RawBlockedByIssueNode[]>();
+  const uniqueIds = Array.from(new Set(issueIds)).filter(Boolean);
+  if (uniqueIds.length === 0) return result;
+
+  const BATCH_SIZE = 25;
+  for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
+    const batch = uniqueIds.slice(i, i + BATCH_SIZE);
+    try {
+      const data = await githubGraphQL<{
+        nodes?: Array<{
+          __typename?: string;
+          id?: string;
+          blockedBy?: { nodes?: Array<RawBlockedByIssueNode | null> | null } | null;
+        } | null> | null;
+      }>(token, FETCH_NATIVE_BLOCKED_BY_QUERY, { ids: batch }, tracker);
+
+      for (const node of data.nodes || []) {
+        if (!node || node.__typename !== 'Issue' || !node.id) continue;
+        const blockers = (node.blockedBy?.nodes || []).filter(
+          (b): b is RawBlockedByIssueNode => Boolean(b?.id && typeof b.number === 'number'),
+        );
+        if (blockers.length > 0) {
+          result.set(node.id, blockers);
+        }
+      }
+    } catch {
+      // Gracefully skip if GitHub GraphQL schema/scopes do not expose blockedBy
+      break;
+    }
+  }
+
+  return result;
+}
+
+async function resolveExternalRefs(
+  token: string,
+  targets: Array<{ owner: string; repoName: string; number: number }>,
+  tracker?: RateLimitTracker,
+): Promise<Map<string, ResolvedExternalRef>> {
+  const resolvedMap = new Map<string, ResolvedExternalRef>();
+  const now = Date.now();
+  const toQuery: Array<{ key: string; owner: string; repoName: string; number: number }> = [];
+  const seenKeys = new Set<string>();
+
+  for (const t of targets) {
+    const owner = t.owner.trim();
+    const repoName = t.repoName.trim();
+    if (!owner || !repoName || !Number.isFinite(t.number) || t.number <= 0) continue;
+    const key = `${owner.toLowerCase()}/${repoName.toLowerCase()}#${t.number}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const cached = externalRefCache.get(key);
+    if (cached && cached.expiresAt > now) {
+      if (cached.ref) resolvedMap.set(key, cached.ref);
+      continue;
+    }
+    toQuery.push({ key, owner, repoName, number: t.number });
+    if (toQuery.length >= 25) break;
+  }
+
+  if (toQuery.length === 0) return resolvedMap;
+
+  const varDefs = toQuery
+    .map((_, idx) => `$o${idx}: String!, $r${idx}: String!, $n${idx}: Int!`)
+    .join(', ');
+  const fields = toQuery
+    .map(
+      (_, idx) => `q${idx}: repository(owner: $o${idx}, name: $r${idx}) {
+    name
+    nameWithOwner
+    issueOrPullRequest(number: $n${idx}) {
+      __typename
+      ... on Issue { id number title url state }
+      ... on PullRequest { id number title url state }
+    }
+  }`,
+    )
+    .join('\n  ');
+  const query = `query ResolveExternalPrereqRefs(${varDefs}) {\n  ${fields}\n}`;
+  const variables: Record<string, string | number> = {};
+  toQuery.forEach((entry, idx) => {
+    variables[`o${idx}`] = entry.owner;
+    variables[`r${idx}`] = entry.repoName;
+    variables[`n${idx}`] = entry.number;
+  });
+
+  try {
+    const data = await githubGraphQL<
+      Record<
+        string,
+        | {
+            name?: string;
+            nameWithOwner?: string;
+            issueOrPullRequest?: {
+              __typename?: string;
+              id?: string;
+              number?: number;
+              title?: string;
+              url?: string | null;
+              state?: 'OPEN' | 'CLOSED' | 'MERGED';
+            } | null;
+          }
+        | null
+        | undefined
+      >
+    >(token, query, variables, tracker);
+
+    const expiresAt = Date.now() + EXTERNAL_REF_TTL_MS;
+    for (let idx = 0; idx < toQuery.length; idx += 1) {
+      const entry = toQuery[idx];
+      const repoRes = data?.[`q${idx}`];
+      const node = repoRes?.issueOrPullRequest;
+      let resolved: ResolvedExternalRef | null = null;
+      if (
+        node &&
+        node.id &&
+        typeof node.number === 'number' &&
+        node.title &&
+        (node.__typename === 'Issue' || node.__typename === 'PullRequest')
+      ) {
+        resolved = {
+          id: node.id,
+          kind: node.__typename === 'PullRequest' ? 'pull_request' : 'issue',
+          number: node.number,
+          title: node.title,
+          url: sanitizeHttpsUrl(node.url),
+          state: node.state || 'OPEN',
+          repoName: repoRes?.name || entry.repoName,
+          nameWithOwner: repoRes?.nameWithOwner || `${entry.owner}/${entry.repoName}`,
+        };
+      }
+      if (externalRefCache.size >= MAX_EXTERNAL_REF_CACHE_ENTRIES) {
+        const oldestKey = externalRefCache.keys().next().value;
+        if (oldestKey) externalRefCache.delete(oldestKey);
+      }
+      externalRefCache.set(entry.key, { ref: resolved, expiresAt });
+      if (resolved) resolvedMap.set(entry.key, resolved);
+    }
+  } catch {
+    // Gracefully skip external ref resolution on GraphQL errors
+  }
+
+  return resolvedMap;
+}
+
+const DEFAULT_BASE_BRANCHES = new Set([
+  'main',
+  'master',
+  'develop',
+  'dev',
+  'staging',
+  'stage',
+  'production',
+  'prod',
+  'release',
+  'trunk',
+]);
+
+interface RepoMeta {
+  id: string;
+  name: string;
+  nameWithOwner: string | null;
+  owner: string | null;
+}
+
+function parseOwnerAndFullName(raw?: RawRepoBase | null): {
+  owner: string | null;
+  nameWithOwner: string | null;
+} {
+  if (!raw) return { owner: null, nameWithOwner: null };
+  if (raw.nameWithOwner && raw.nameWithOwner.includes('/')) {
+    const [owner] = raw.nameWithOwner.split('/');
+    return { owner: owner || null, nameWithOwner: raw.nameWithOwner };
+  }
+  if (raw.url) {
+    const m = /github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)/i.exec(raw.url);
+    if (m) {
+      return { owner: m[1], nameWithOwner: `${m[1]}/${m[2]}` };
+    }
+  }
+  return { owner: null, nameWithOwner: null };
+}
+
+function collectPrTextPrerequisites(
+  prNode: RawPrNode,
+  openPrByRepoAndHeadRef: Map<string, RawPrNode>,
+): ExtractedRawPrerequisite[] {
+  const collected: ExtractedRawPrerequisite[] = [];
+
+  // 1. Stacked PR detection (PR targets another open PR's branch)
+  if (prNode.state === 'OPEN' && prNode.repository?.id && prNode.baseRefName) {
+    const baseBranch = prNode.baseRefName.trim().toLowerCase();
+    if (baseBranch && !DEFAULT_BASE_BRANCHES.has(baseBranch)) {
+      const basePr = openPrByRepoAndHeadRef.get(`${prNode.repository.id}:${baseBranch}`);
+      if (basePr && basePr.id !== prNode.id) {
+        const { owner } = parseOwnerAndFullName(basePr.repository);
+        collected.push({
+          ref: {
+            kind: 'pull_request',
+            number: basePr.number,
+            owner,
+            repoName: basePr.repository?.name || prNode.repository.name,
+            rawUrl: sanitizeHttpsUrl(basePr.url),
+          },
+          textLabel: basePr.title,
+          statusHint: 'open',
+          source: 'pr_stack',
+          fromCodeReview: false,
+          notedBy: sanitizePerson(prNode.author),
+          notedAt: prNode.createdAt,
+          sourcePrNumber: prNode.number,
+        });
+      }
+    }
+  }
+
+  // 2. PR description (body)
+  if (prNode.body) {
+    collected.push(
+      ...extractPrerequisitesFromText({
+        text: prNode.body,
+        source: 'pr_body',
+        fromCodeReview: false,
+        notedBy: sanitizePerson(prNode.author),
+        notedAt: prNode.createdAt,
+        sourcePrNumber: prNode.number,
+      }),
+    );
+  }
+
+  // 3. Code review formal reviews
+  for (const r of prNode.reviews?.nodes || []) {
+    if (!r || r.state === 'PENDING' || isBotRawUser(r.author) || !r.body) continue;
+    collected.push(
+      ...extractPrerequisitesFromText({
+        text: r.body,
+        source: 'code_review',
+        fromCodeReview: true,
+        notedBy: sanitizePerson(r.author),
+        notedAt: r.submittedAt || r.createdAt,
+        sourcePrNumber: prNode.number,
+      }),
+    );
+  }
+
+  // 4. Code review inline review threads (respects isResolved!)
+  for (const thread of prNode.reviewThreads?.nodes || []) {
+    if (!thread) continue;
+    const isResolvedThread = Boolean(thread.isResolved);
+    for (const tc of thread.comments?.nodes || []) {
+      if (!tc || isBotRawUser(tc.author) || !tc.body) continue;
+      collected.push(
+        ...extractPrerequisitesFromText({
+          text: tc.body,
+          source: 'code_review',
+          fromCodeReview: true,
+          notedBy: sanitizePerson(tc.author),
+          notedAt: tc.createdAt,
+          sourcePrNumber: prNode.number,
+          isResolvedThread,
+        }),
+      );
+    }
+  }
+
+  // 5. PR conversation comments (often where post-review blockers/dependencies are discussed)
+  for (const c of prNode.comments?.nodes || []) {
+    if (!c || isBotRawUser(c.author) || !c.body) continue;
+    collected.push(
+      ...extractPrerequisitesFromText({
+        text: c.body,
+        source: 'code_review',
+        fromCodeReview: true,
+        notedBy: sanitizePerson(c.author),
+        notedAt: c.createdAt,
+        sourcePrNumber: prNode.number,
+      }),
+    );
+  }
+
+  return collected;
+}
+
 async function fetchGitHubProjectStatusUncached(
   token: string,
   authMode: 'token' | 'oauth',
@@ -1906,6 +2284,10 @@ async function fetchGitHubProjectStatusUncached(
   const targetProject = await findTargetProject(token, cacheKey, ownerLoginOverride, tracker);
 
   const repoMap = new Map<string, ProjectRepo>();
+  const repoMetaById = new Map<string, RepoMeta>();
+  const repoMetaByName = new Map<string, RepoMeta>();
+  const repoMetaByFullName = new Map<string, RepoMeta>();
+
   const registerRepo = (raw?: RawRepoBase | null): ProjectRepo => {
     if (!raw || !raw.id) {
       const fallbackId = 'repo:draft';
@@ -1927,6 +2309,23 @@ async function fetchGitHubProjectStatusUncached(
       repoMap.set(fallbackId, draftRepo);
       return draftRepo;
     }
+
+    const { owner, nameWithOwner } = parseOwnerAndFullName(raw);
+    const meta: RepoMeta = {
+      id: raw.id,
+      name: raw.name,
+      nameWithOwner,
+      owner,
+    };
+    const existingMeta = repoMetaById.get(raw.id);
+    if (!existingMeta || (!existingMeta.nameWithOwner && meta.nameWithOwner)) {
+      repoMetaById.set(raw.id, meta);
+      repoMetaByName.set(raw.name.toLowerCase(), meta);
+      if (meta.nameWithOwner) {
+        repoMetaByFullName.set(meta.nameWithOwner.toLowerCase(), meta);
+      }
+    }
+
     const existing = repoMap.get(raw.id);
     if (existing) return existing;
     const repo: ProjectRepo = {
@@ -1989,8 +2388,18 @@ async function fetchGitHubProjectStatusUncached(
     cursor = pageInfo.endCursor;
   }
 
-  // Collect all unique OPEN PR IDs that need full review/commit/closing-ref details
+  // Register repositories from project items too so all nameWithOwner mappings exist early
+  for (const item of rawItems) {
+    const content = item.content;
+    if (!content) continue;
+    if (content.__typename === 'Issue' || content.__typename === 'PullRequest') {
+      registerRepo(content.repository);
+    }
+  }
+
+  // Collect all unique OPEN PR IDs that need full review/commit/body/closing-ref details
   const prIdsToEnrich = new Set<string>(repoOpenPrIds);
+  const openIssueContentIdsForBlockedBy: string[] = [];
   for (const item of rawItems) {
     const content = item.content;
     if (!content) continue;
@@ -1999,6 +2408,7 @@ async function fetchGitHubProjectStatusUncached(
     } else if (content.__typename === 'Issue') {
       const { status } = extractProjectFields(item);
       if (content.state === 'CLOSED' || isDoneStatus(status)) continue;
+      openIssueContentIdsForBlockedBy.push(content.id);
       for (const ev of content.timelineItems?.nodes || []) {
         if (!ev) continue;
         if (
@@ -2018,16 +2428,19 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
-  const fullPrById = await fetchFullPullRequestsByIds(
-    token,
-    Array.from(prIdsToEnrich),
-    tracker,
-  );
+  const [fullPrById, nativeBlockedByMap] = await Promise.all([
+    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker),
+    fetchNativeBlockedBy(token, openIssueContentIdsForBlockedBy, tracker),
+  ]);
 
   const allRepoOpenPrs: RawPrNode[] = [];
   for (const prId of repoOpenPrIds) {
     const fullPr = fullPrById.get(prId);
     if (fullPr) allRepoOpenPrs.push(fullPr);
+  }
+
+  for (const prNode of fullPrById.values()) {
+    registerRepo(prNode.repository);
   }
 
   // Build directory of known project users (by lowercase login) and collect all mentioned logins
@@ -2038,7 +2451,6 @@ async function fetchGitHubProjectStatusUncached(
     if (!person) return;
     const key = raw.login.trim().toLowerCase();
     const existing = knownUsersByLogin.get(key);
-    // Prefer entry with real displayName/avatar over sparser entry
     if (!existing || (!existing.avatarUrl && person.avatarUrl)) {
       knownUsersByLogin.set(key, person);
     }
@@ -2118,14 +2530,89 @@ async function fetchGitHubProjectStatusUncached(
     return knownUsersByLogin.get(key) || null;
   };
 
-  // Track all project issues (and specifically open project issues)
+  // Index all project issues & PRs for cross-referencing (PR description linking + prerequisite resolution)
   const openIssueIdsInProject = new Set<string>();
   const allIssueIdsInProject = new Set<string>();
-  const closingPrsByIssueId = new Map<string, LinkedPullRequest[]>();
+  const issueIdByRepoKeyAndNum = new Map<string, string>();
+  const prIdByRepoKeyAndNum = new Map<string, string>();
+  const openPrByRepoAndHeadRef = new Map<string, RawPrNode>();
+
+  const indexRepoKey = (
+    map: Map<string, string>,
+    repoRaw: RawRepoBase | null | undefined,
+    num: number,
+    targetId: string,
+  ) => {
+    if (!repoRaw?.id) return;
+    map.set(`${repoRaw.id}#${num}`, targetId);
+    if (repoRaw.name) {
+      map.set(`name:${repoRaw.name.toLowerCase()}#${num}`, targetId);
+    }
+    const { nameWithOwner } = parseOwnerAndFullName(repoRaw);
+    if (nameWithOwner) {
+      map.set(`full:${nameWithOwner.toLowerCase()}#${num}`, targetId);
+    }
+  };
+
+  const resolveRepoForRef = (ref: ParsedGitHubRef, defaultRepoId: string): RepoMeta | null => {
+    if (ref.owner && ref.repoName) {
+      const fullKey = `${ref.owner}/${ref.repoName}`.toLowerCase();
+      const known = repoMetaByFullName.get(fullKey);
+      if (known) return known;
+      return {
+        id: '',
+        name: ref.repoName,
+        nameWithOwner: `${ref.owner}/${ref.repoName}`,
+        owner: ref.owner,
+      };
+    }
+    if (ref.repoName) {
+      return repoMetaByName.get(ref.repoName.toLowerCase()) || null;
+    }
+    return repoMetaById.get(defaultRepoId) || null;
+  };
+
+  const resolveProjectIssueId = (ref: ParsedGitHubRef, defaultRepoId: string): string | null => {
+    const repoMeta = resolveRepoForRef(ref, defaultRepoId);
+    if (!repoMeta) return null;
+    if (repoMeta.id) {
+      const direct = issueIdByRepoKeyAndNum.get(`${repoMeta.id}#${ref.number}`);
+      if (direct) return direct;
+    }
+    if (repoMeta.nameWithOwner) {
+      const byFull = issueIdByRepoKeyAndNum.get(
+        `full:${repoMeta.nameWithOwner.toLowerCase()}#${ref.number}`,
+      );
+      if (byFull) return byFull;
+    }
+    return issueIdByRepoKeyAndNum.get(`name:${repoMeta.name.toLowerCase()}#${ref.number}`) || null;
+  };
+
+  const resolveKnownPrId = (ref: ParsedGitHubRef, defaultRepoId: string): string | null => {
+    const repoMeta = resolveRepoForRef(ref, defaultRepoId);
+    if (!repoMeta) return null;
+    if (repoMeta.id) {
+      const direct = prIdByRepoKeyAndNum.get(`${repoMeta.id}#${ref.number}`);
+      if (direct) return direct;
+    }
+    if (repoMeta.nameWithOwner) {
+      const byFull = prIdByRepoKeyAndNum.get(
+        `full:${repoMeta.nameWithOwner.toLowerCase()}#${ref.number}`,
+      );
+      if (byFull) return byFull;
+    }
+    return prIdByRepoKeyAndNum.get(`name:${repoMeta.name.toLowerCase()}#${ref.number}`) || null;
+  };
 
   for (const item of rawItems) {
     if (item.content?.__typename === 'Issue') {
       allIssueIdsInProject.add(item.content.id);
+      indexRepoKey(
+        issueIdByRepoKeyAndNum,
+        item.content.repository,
+        item.content.number,
+        item.content.id,
+      );
       const { status } = extractProjectFields(item);
       if (item.content.state === 'OPEN' && !isDoneStatus(status)) {
         openIssueIdsInProject.add(item.content.id);
@@ -2133,223 +2620,420 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
+  for (const prNode of fullPrById.values()) {
+    indexRepoKey(prIdByRepoKeyAndNum, prNode.repository, prNode.number, prNode.id);
+    if (prNode.state === 'OPEN' && prNode.repository?.id && prNode.headRefName) {
+      openPrByRepoAndHeadRef.set(
+        `${prNode.repository.id}:${prNode.headRefName.trim().toLowerCase()}`,
+        prNode,
+      );
+    }
+  }
+
+  // Link PRs to Issues via: (1) GitHub native closingIssuesReferences, (2) PR description/title/author comments/branch, (3) Issue description/comments
+  const closingPrsByIssueId = new Map<string, LinkedPullRequest[]>();
+  const descriptionLinkedPrsByIssueId = new Map<string, LinkedPullRequest[]>();
   const indexedClosingPrIds = new Set<string>();
-  const indexPrClosingRefs = (prNode: RawPrNode) => {
-    if (indexedClosingPrIds.has(prNode.id)) return;
+
+  for (const prNode of fullPrById.values()) {
+    if (indexedClosingPrIds.has(prNode.id)) continue;
     indexedClosingPrIds.add(prNode.id);
     const normalized = normalizePr(prNode);
+
+    const nativeLinkedIssueIds = new Set<string>();
     for (const ref of prNode.closingIssuesReferences?.nodes || []) {
       if (ref?.id && allIssueIdsInProject.has(ref.id)) {
+        nativeLinkedIssueIds.add(ref.id);
         const list = closingPrsByIssueId.get(ref.id) || [];
-        list.push(normalized);
+        list.push({ ...normalized, linkSource: 'github' });
         closingPrsByIssueId.set(ref.id, list);
       }
     }
-  };
 
-  for (const prNode of fullPrById.values()) {
-    indexPrClosingRefs(prNode);
+    // Parse PR description / title / author comments / branch for task links not formally set in GitHub UI
+    const prAuthorLogin = (prNode.author?.login || '').toLowerCase();
+    const authorComments = (prNode.comments?.nodes || [])
+      .filter(
+        (c) =>
+          c &&
+          !isBotRawUser(c.author) &&
+          prAuthorLogin &&
+          (c.author?.login || '').toLowerCase() === prAuthorLogin,
+      )
+      .map((c) => c?.body);
+
+    const descRefs = extractLinkedIssuesFromPrText({
+      title: prNode.title,
+      body: prNode.body,
+      headRefName: prNode.headRefName,
+      authorComments,
+    });
+
+    const prRepoId = prNode.repository?.id || '';
+    for (const ref of descRefs) {
+      const targetIssueId = resolveProjectIssueId(ref, prRepoId);
+      if (!targetIssueId || nativeLinkedIssueIds.has(targetIssueId)) continue;
+      const list = descriptionLinkedPrsByIssueId.get(targetIssueId) || [];
+      if (!list.some((existing) => existing.id === prNode.id)) {
+        list.push({ ...normalized, linkSource: 'description' });
+        descriptionLinkedPrsByIssueId.set(targetIssueId, list);
+      }
+    }
   }
+
+  // Also detect PR links pasted in Issue description or Issue comments
+  for (const item of rawItems) {
+    if (item.content?.__typename !== 'Issue') continue;
+    const issue = item.content;
+    const issueRepoId = issue.repository?.id || '';
+    const nonBotComments = (issue.comments?.nodes || [])
+      .filter((c) => c && !isBotRawUser(c.author))
+      .map((c) => c?.body);
+    const prRefs = extractLinkedPrsFromIssueText({
+      body: issue.body,
+      comments: nonBotComments,
+    });
+    for (const ref of prRefs) {
+      const prId = resolveKnownPrId(ref, issueRepoId);
+      if (!prId) continue;
+      const fullPr = fullPrById.get(prId);
+      if (!fullPr) continue;
+      const list = descriptionLinkedPrsByIssueId.get(issue.id) || [];
+      if (!list.some((existing) => existing.id === fullPr.id)) {
+        list.push({ ...normalizePr(fullPr), linkSource: 'description' });
+        descriptionLinkedPrsByIssueId.set(issue.id, list);
+      }
+    }
+  }
+
+  // Process Issues FIRST so every PR linked to an open project issue (natively OR via description) is marked attached
+  const issueItems = rawItems.filter((it) => it.content?.__typename === 'Issue');
+  const prProjectItems = rawItems.filter((it) => it.content?.__typename === 'PullRequest');
+  const draftProjectItems = rawItems.filter((it) => it.content?.__typename === 'DraftIssue');
 
   const trackedItems: TrackedItem[] = [];
   const attachedOpenPrIds = new Set<string>();
+  const rawPrerequisitesByItemId = new Map<string, ExtractedRawPrerequisite[]>();
 
-  for (const item of rawItems) {
-    const content = item.content;
-    if (!content) continue;
-    const { status: projectStatus, priority } = extractProjectFields(item);
+  for (const item of issueItems) {
+    const content = item.content as RawIssueNode;
+    const { status: projectStatus, priority, dependencyFieldValues } = extractProjectFields(item);
+    const repo = registerRepo(content.repository);
+    const assignees = dedupePeople(
+      (content.assignees?.nodes || []).map((a) => sanitizePerson(a)),
+    );
 
-    if (content.__typename === 'Issue') {
-      const repo = registerRepo(content.repository);
-      const assignees = dedupePeople(
-        (content.assignees?.nodes || []).map((a) => sanitizePerson(a)),
-      );
+    const isClosedOrDone = content.state === 'CLOSED' || isDoneStatus(projectStatus);
+    const isActiveIssue =
+      !isClosedOrDone && !isBacklogStatus(projectStatus) && !isBlockedStatus(projectStatus);
 
-      // Strictly keep ONLY PRs truly connected to this issue (ConnectedEvent minus DisconnectedEvent,
-      // CrossReferencedEvent with willCloseTarget===true, closingIssuesReferences, or a same-repo
-      // open Draft PR referencing an active non-backlog/non-blocked issue).
-      const isClosedOrDone = content.state === 'CLOSED' || isDoneStatus(projectStatus);
-      const isActiveIssue =
-        !isClosedOrDone && !isBacklogStatus(projectStatus) && !isBlockedStatus(projectStatus);
+    const connectedPrMap = new Map<string, LinkedPullRequest>();
+    const explicitlyDisconnectedPrIds = new Set<string>();
 
-      const connectedPrMap = new Map<string, LinkedPullRequest>();
-      for (const ev of content.timelineItems?.nodes || []) {
-        if (!ev) continue;
-        if (ev.__typename === 'ConnectedEvent' && ev.subject?.__typename === 'PullRequest') {
-          const fullPr = fullPrById.get(ev.subject.id);
-          connectedPrMap.set(
-            ev.subject.id,
-            fullPr ? normalizePr(fullPr) : normalizePrStub(ev.subject),
-          );
-        } else if (ev.__typename === 'DisconnectedEvent' && ev.subject?.id) {
-          connectedPrMap.delete(ev.subject.id);
-        } else if (
-          ev.__typename === 'CrossReferencedEvent' &&
-          ev.source?.__typename === 'PullRequest'
-        ) {
-          const fullPr = fullPrById.get(ev.source.id);
-          const closingRefsCount = fullPr?.closingIssuesReferences?.nodes?.length || 0;
-          const isSameRepoOpenDraft =
-            isActiveIssue &&
-            ev.source.state === 'OPEN' &&
-            ev.source.isDraft &&
-            ev.source.repository?.id === content.repository?.id &&
-            closingRefsCount === 0;
-          if (ev.willCloseTarget === true || isSameRepoOpenDraft) {
-            connectedPrMap.set(
-              ev.source.id,
-              fullPr ? normalizePr(fullPr) : normalizePrStub(ev.source),
-            );
-          }
+    for (const ev of content.timelineItems?.nodes || []) {
+      if (!ev) continue;
+      if (ev.__typename === 'ConnectedEvent' && ev.subject?.__typename === 'PullRequest') {
+        explicitlyDisconnectedPrIds.delete(ev.subject.id);
+        const fullPr = fullPrById.get(ev.subject.id);
+        connectedPrMap.set(ev.subject.id, {
+          ...(fullPr ? normalizePr(fullPr) : normalizePrStub(ev.subject)),
+          linkSource: 'github',
+        });
+      } else if (ev.__typename === 'DisconnectedEvent' && ev.subject?.id) {
+        explicitlyDisconnectedPrIds.add(ev.subject.id);
+        connectedPrMap.delete(ev.subject.id);
+      } else if (
+        ev.__typename === 'CrossReferencedEvent' &&
+        ev.source?.__typename === 'PullRequest'
+      ) {
+        const fullPr = fullPrById.get(ev.source.id);
+        const closingRefsCount = fullPr?.closingIssuesReferences?.nodes?.length || 0;
+        const isSameRepoOpenDraft =
+          isActiveIssue &&
+          ev.source.state === 'OPEN' &&
+          ev.source.isDraft &&
+          ev.source.repository?.id === content.repository?.id &&
+          closingRefsCount === 0;
+        if (ev.willCloseTarget === true || isSameRepoOpenDraft) {
+          connectedPrMap.set(ev.source.id, {
+            ...(fullPr ? normalizePr(fullPr) : normalizePrStub(ev.source)),
+            linkSource: 'github',
+          });
         }
       }
+    }
 
-      for (const pr of closingPrsByIssueId.get(content.id) || []) {
+    for (const pr of closingPrsByIssueId.get(content.id) || []) {
+      connectedPrMap.set(pr.id, pr);
+    }
+
+    for (const pr of descriptionLinkedPrsByIssueId.get(content.id) || []) {
+      if (explicitlyDisconnectedPrIds.has(pr.id)) continue;
+      if (!connectedPrMap.has(pr.id)) {
         connectedPrMap.set(pr.id, pr);
       }
+    }
 
-      const linkedPrs = Array.from(connectedPrMap.values()).sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-      );
+    const linkedPrs = Array.from(connectedPrMap.values()).sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+    );
 
-      if (!isClosedOrDone) {
-        for (const pr of linkedPrs) {
-          if (pr.state === 'OPEN') attachedOpenPrIds.add(pr.id);
+    if (!isClosedOrDone) {
+      for (const pr of linkedPrs) {
+        if (pr.state === 'OPEN') attachedOpenPrIds.add(pr.id);
+      }
+    }
+
+    const linkedOpenFullPrs: RawPrNode[] = [];
+    const allLinkedFullPrs: RawPrNode[] = [];
+    for (const pr of linkedPrs) {
+      const fullPr = fullPrById.get(pr.id);
+      if (fullPr) {
+        allLinkedFullPrs.push(fullPr);
+        if (!isClosedOrDone && pr.state === 'OPEN') {
+          linkedOpenFullPrs.push(fullPr);
         }
       }
+    }
 
-      const linkedOpenFullPrs: RawPrNode[] = [];
-      if (!isClosedOrDone) {
-        for (const pr of linkedPrs) {
-          if (pr.state === 'OPEN') {
-            const fullPr = fullPrById.get(pr.id);
-            if (fullPr) linkedOpenFullPrs.push(fullPr);
-          }
-        }
-      }
+    const unansweredMentions = isClosedOrDone
+      ? []
+      : computeUnansweredMentions(content, linkedOpenFullPrs, resolveMentionedLogin);
 
-      const unansweredMentions = isClosedOrDone
-        ? []
-        : computeUnansweredMentions(content, linkedOpenFullPrs, resolveMentionedLogin);
+    const issueAuthor = sanitizePerson(content.author);
+    const classification = classifyActiveItem({
+      isClosedOrDone,
+      assignees,
+      issueAuthor,
+      issueNumber: content.number,
+      linkedPrs,
+      unansweredMentions,
+      projectStatus,
+      fallbackUpdatedAt: content.updatedAt || item.updatedAt,
+    });
 
-      const issueAuthor = sanitizePerson(content.author);
-      const classification = classifyActiveItem({
-        isClosedOrDone,
-        assignees,
-        issueAuthor,
-        issueNumber: content.number,
-        linkedPrs,
-        unansweredMentions,
-        projectStatus,
-        fallbackUpdatedAt: content.updatedAt || item.updatedAt,
-      });
+    // Collect prerequisites from native blockedBy, project fields, issue body, issue comments, and all linked PRs (including code reviews!)
+    const rawPrereqs: ExtractedRawPrerequisite[] = [];
 
-      trackedItems.push({
-        id: item.id,
-        kind: 'issue',
-        number: content.number,
-        title: content.title,
-        url: sanitizeHttpsUrl(content.url),
-        repoId: repo.id,
-        repoName: repo.name,
-        projectStatus,
-        priority,
-        labels: (content.labels?.nodes || [])
-          .filter((l): l is { name: string; color: string } => Boolean(l?.name))
-          .map((l) => ({ name: l.name, color: l.color })),
-        assignees,
-        author: sanitizePerson(content.author),
-        linkedPrs,
-        ...classification,
-        createdAt: content.createdAt,
-        updatedAt: content.updatedAt,
-      });
-    } else if (content.__typename === 'PullRequest') {
-      const fullPr = fullPrById.get(content.id);
-      const linkedToOpenTrackedIssue = (fullPr?.closingIssuesReferences?.nodes || []).some(
-        (ref) => ref?.id && openIssueIdsInProject.has(ref.id),
-      );
-      if (linkedToOpenTrackedIssue) {
-        attachedOpenPrIds.add(content.id);
-        continue;
-      }
-
-      const repo = registerRepo(fullPr?.repository || content.repository);
-      const normalizedPr = fullPr ? normalizePr(fullPr) : normalizePrStub(content);
-      if (normalizedPr.state === 'OPEN') attachedOpenPrIds.add(normalizedPr.id);
-
-      const assignees = dedupePeople(
-        (fullPr?.assignees?.nodes || []).map((a) => sanitizePerson(a)),
-      );
-      const isClosedOrDone = content.state !== 'OPEN' || isDoneStatus(projectStatus);
-      const unansweredMentions =
-        isClosedOrDone || !fullPr
-          ? []
-          : computeUnansweredMentions(null, [fullPr], resolveMentionedLogin);
-
-      const classification = classifyActiveItem({
-        isClosedOrDone,
-        assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
-        issueAuthor: normalizedPr.author,
-        linkedPrs: [normalizedPr],
-        unansweredMentions,
-        projectStatus,
-        fallbackUpdatedAt: content.updatedAt || item.updatedAt,
-      });
-
-      trackedItems.push({
-        id: item.id,
-        kind: 'pull_request',
-        number: content.number,
-        title: content.title,
-        url: sanitizeHttpsUrl(content.url),
-        repoId: repo.id,
-        repoName: repo.name,
-        projectStatus,
-        priority,
-        labels: [],
-        assignees,
-        author: normalizedPr.author,
-        linkedPrs: [normalizedPr],
-        ...classification,
-        createdAt: content.createdAt,
-        updatedAt: content.updatedAt,
-      });
-    } else if (content.__typename === 'DraftIssue') {
-      const repo = registerRepo(null);
-      const assignees = dedupePeople(
-        (content.assignees?.nodes || []).map((a) => sanitizePerson(a)),
-      );
-      const isClosedOrDone = isDoneStatus(projectStatus);
-      const classification = classifyActiveItem({
-        isClosedOrDone,
-        assignees,
-        issueAuthor: null,
-        linkedPrs: [],
-        unansweredMentions: [],
-        projectStatus,
-        fallbackUpdatedAt: content.updatedAt || item.updatedAt,
-      });
-
-      trackedItems.push({
-        id: item.id,
-        kind: 'draft',
-        number: null,
-        title: content.title,
-        url: null,
-        repoId: repo.id,
-        repoName: repo.name,
-        projectStatus,
-        priority,
-        labels: [],
-        assignees,
-        author: null,
-        linkedPrs: [],
-        ...classification,
-        createdAt: content.createdAt,
-        updatedAt: content.updatedAt,
+    for (const blocker of nativeBlockedByMap.get(content.id) || []) {
+      const { owner } = parseOwnerAndFullName(blocker.repository);
+      rawPrereqs.push({
+        ref: {
+          kind: 'issue',
+          number: blocker.number,
+          owner,
+          repoName: blocker.repository?.name || repo.name,
+          rawUrl: sanitizeHttpsUrl(blocker.url),
+        },
+        textLabel: blocker.title,
+        statusHint: blocker.state === 'CLOSED' ? 'done' : 'open',
+        source: 'github_blocked_by',
+        fromCodeReview: false,
+        notedBy: null,
+        notedAt: null,
+        sourcePrNumber: null,
       });
     }
+
+    for (const fieldVal of dependencyFieldValues) {
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: fieldVal,
+          source: 'project_field',
+          fromCodeReview: false,
+          treatWholeTextAsPrerequisiteList: true,
+        }),
+      );
+    }
+
+    if (content.body) {
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: content.body,
+          source: 'issue_body',
+          fromCodeReview: false,
+          notedBy: issueAuthor,
+          notedAt: content.createdAt,
+        }),
+      );
+    }
+
+    for (const c of content.comments?.nodes || []) {
+      if (!c || isBotRawUser(c.author) || !c.body) continue;
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: c.body,
+          source: 'issue_comment',
+          fromCodeReview: false,
+          notedBy: sanitizePerson(c.author),
+          notedAt: c.createdAt,
+        }),
+      );
+    }
+
+    for (const fullPr of allLinkedFullPrs) {
+      rawPrereqs.push(...collectPrTextPrerequisites(fullPr, openPrByRepoAndHeadRef));
+    }
+
+    rawPrerequisitesByItemId.set(item.id, rawPrereqs);
+
+    trackedItems.push({
+      id: item.id,
+      kind: 'issue',
+      number: content.number,
+      title: content.title,
+      url: sanitizeHttpsUrl(content.url),
+      repoId: repo.id,
+      repoName: repo.name,
+      projectStatus,
+      priority,
+      labels: (content.labels?.nodes || [])
+        .filter((l): l is { name: string; color: string } => Boolean(l?.name))
+        .map((l) => ({ name: l.name, color: l.color })),
+      assignees,
+      author: issueAuthor,
+      linkedPrs,
+      prerequisites: [],
+      ...classification,
+      createdAt: content.createdAt,
+      updatedAt: content.updatedAt,
+    });
+  }
+
+  for (const item of prProjectItems) {
+    const content = item.content as RawPrStub & { __typename: 'PullRequest' };
+    const { status: projectStatus, priority, dependencyFieldValues } = extractProjectFields(item);
+    const fullPr = fullPrById.get(content.id);
+    const linkedToOpenTrackedIssue =
+      attachedOpenPrIds.has(content.id) ||
+      (fullPr?.closingIssuesReferences?.nodes || []).some(
+        (ref) => ref?.id && openIssueIdsInProject.has(ref.id),
+      );
+    if (linkedToOpenTrackedIssue) {
+      attachedOpenPrIds.add(content.id);
+      continue;
+    }
+
+    const repo = registerRepo(fullPr?.repository || content.repository);
+    const normalizedPr = fullPr ? normalizePr(fullPr) : normalizePrStub(content);
+    if (normalizedPr.state === 'OPEN') attachedOpenPrIds.add(normalizedPr.id);
+
+    const assignees = dedupePeople(
+      (fullPr?.assignees?.nodes || []).map((a) => sanitizePerson(a)),
+    );
+    const isClosedOrDone = content.state !== 'OPEN' || isDoneStatus(projectStatus);
+    const unansweredMentions =
+      isClosedOrDone || !fullPr
+        ? []
+        : computeUnansweredMentions(null, [fullPr], resolveMentionedLogin);
+
+    const classification = classifyActiveItem({
+      isClosedOrDone,
+      assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
+      issueAuthor: normalizedPr.author,
+      linkedPrs: [normalizedPr],
+      unansweredMentions,
+      projectStatus,
+      fallbackUpdatedAt: content.updatedAt || item.updatedAt,
+    });
+
+    const rawPrereqs: ExtractedRawPrerequisite[] = [];
+    for (const fieldVal of dependencyFieldValues) {
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: fieldVal,
+          source: 'project_field',
+          fromCodeReview: false,
+          treatWholeTextAsPrerequisiteList: true,
+        }),
+      );
+    }
+    if (fullPr) {
+      rawPrereqs.push(...collectPrTextPrerequisites(fullPr, openPrByRepoAndHeadRef));
+    }
+    rawPrerequisitesByItemId.set(item.id, rawPrereqs);
+
+    trackedItems.push({
+      id: item.id,
+      kind: 'pull_request',
+      number: content.number,
+      title: content.title,
+      url: sanitizeHttpsUrl(content.url),
+      repoId: repo.id,
+      repoName: repo.name,
+      projectStatus,
+      priority,
+      labels: [],
+      assignees,
+      author: normalizedPr.author,
+      linkedPrs: [normalizedPr],
+      prerequisites: [],
+      ...classification,
+      createdAt: content.createdAt,
+      updatedAt: content.updatedAt,
+    });
+  }
+
+  for (const item of draftProjectItems) {
+    const content = item.content as RawDraftNode;
+    const { status: projectStatus, priority, dependencyFieldValues } = extractProjectFields(item);
+    const repo = registerRepo(null);
+    const assignees = dedupePeople(
+      (content.assignees?.nodes || []).map((a) => sanitizePerson(a)),
+    );
+    const isClosedOrDone = isDoneStatus(projectStatus);
+    const classification = classifyActiveItem({
+      isClosedOrDone,
+      assignees,
+      issueAuthor: null,
+      linkedPrs: [],
+      unansweredMentions: [],
+      projectStatus,
+      fallbackUpdatedAt: content.updatedAt || item.updatedAt,
+    });
+
+    const rawPrereqs: ExtractedRawPrerequisite[] = [];
+    for (const fieldVal of dependencyFieldValues) {
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: fieldVal,
+          source: 'project_field',
+          fromCodeReview: false,
+          treatWholeTextAsPrerequisiteList: true,
+        }),
+      );
+    }
+    if (content.body) {
+      rawPrereqs.push(
+        ...extractPrerequisitesFromText({
+          text: content.body,
+          source: 'issue_body',
+          fromCodeReview: false,
+          notedAt: content.createdAt,
+        }),
+      );
+    }
+    rawPrerequisitesByItemId.set(item.id, rawPrereqs);
+
+    trackedItems.push({
+      id: item.id,
+      kind: 'draft',
+      number: null,
+      title: content.title,
+      url: null,
+      repoId: repo.id,
+      repoName: repo.name,
+      projectStatus,
+      priority,
+      labels: [],
+      assignees,
+      author: null,
+      linkedPrs: [],
+      prerequisites: [],
+      ...classification,
+      createdAt: content.createdAt,
+      updatedAt: content.updatedAt,
+    });
   }
 
   // Surface any OPEN Pull Request across connected repositories that wasn't already attached to an open project issue
@@ -2373,8 +3057,14 @@ async function fetchGitHubProjectStatusUncached(
       fallbackUpdatedAt: prNode.updatedAt,
     });
 
+    const itemId = `repo-pr:${prNode.id}`;
+    rawPrerequisitesByItemId.set(
+      itemId,
+      collectPrTextPrerequisites(prNode, openPrByRepoAndHeadRef),
+    );
+
     trackedItems.push({
-      id: `repo-pr:${prNode.id}`,
+      id: itemId,
       kind: 'pull_request',
       number: prNode.number,
       title: prNode.title,
@@ -2387,9 +3077,246 @@ async function fetchGitHubProjectStatusUncached(
       assignees,
       author: normalizedPr.author,
       linkedPrs: [normalizedPr],
+      prerequisites: [],
       ...classification,
       createdAt: prNode.createdAt,
       updatedAt: prNode.updatedAt,
+    });
+  }
+
+  // Pass 2: Resolve all referenced prerequisites against project items, fetched PRs, and external GitHub refs
+  const trackedItemByRepoAndNum = new Map<string, TrackedItem>();
+  for (const item of trackedItems) {
+    if (item.number === null) continue;
+    const repoMeta = repoMetaById.get(item.repoId);
+    trackedItemByRepoAndNum.set(`${item.repoId}#${item.number}`, item);
+    trackedItemByRepoAndNum.set(`name:${item.repoName.toLowerCase()}#${item.number}`, item);
+    if (repoMeta?.nameWithOwner) {
+      trackedItemByRepoAndNum.set(
+        `full:${repoMeta.nameWithOwner.toLowerCase()}#${item.number}`,
+        item,
+      );
+    }
+  }
+
+  const findTrackedItemForRef = (ref: ParsedGitHubRef, defaultRepoId: string): TrackedItem | null => {
+    const repoMeta = resolveRepoForRef(ref, defaultRepoId);
+    if (!repoMeta) return null;
+    if (repoMeta.id) {
+      const direct = trackedItemByRepoAndNum.get(`${repoMeta.id}#${ref.number}`);
+      if (direct) return direct;
+    }
+    if (repoMeta.nameWithOwner) {
+      const byFull = trackedItemByRepoAndNum.get(
+        `full:${repoMeta.nameWithOwner.toLowerCase()}#${ref.number}`,
+      );
+      if (byFull) return byFull;
+    }
+    return trackedItemByRepoAndNum.get(`name:${repoMeta.name.toLowerCase()}#${ref.number}`) || null;
+  };
+
+  // Collect external refs not already present in trackedItems or fullPrById
+  const externalLookupTargets: Array<{ owner: string; repoName: string; number: number }> = [];
+  for (const item of trackedItems) {
+    const raws = rawPrerequisitesByItemId.get(item.id) || [];
+    for (const raw of raws) {
+      if (!raw.ref) continue;
+      if (findTrackedItemForRef(raw.ref, item.repoId)) continue;
+      if (resolveKnownPrId(raw.ref, item.repoId)) continue;
+      const repoMeta = resolveRepoForRef(raw.ref, item.repoId);
+      if (repoMeta?.owner && repoMeta.name) {
+        externalLookupTargets.push({
+          owner: repoMeta.owner,
+          repoName: repoMeta.name,
+          number: raw.ref.number,
+        });
+      }
+    }
+  }
+
+  const resolvedExternalRefs = await resolveExternalRefs(token, externalLookupTargets, tracker);
+
+  const sourcePriority = (src: TaskPrerequisite['source']): number => {
+    switch (src) {
+      case 'github_blocked_by':
+        return 6;
+      case 'code_review':
+        return 5;
+      case 'pr_stack':
+        return 4;
+      case 'project_field':
+        return 3;
+      case 'issue_body':
+        return 2;
+      case 'pr_body':
+        return 2;
+      case 'issue_comment':
+        return 1;
+    }
+  };
+
+  const statusRank = (status: TaskPrerequisite['status']): number => {
+    if (status === 'open') return 0;
+    if (status === 'unknown') return 1;
+    return 2;
+  };
+
+  for (const item of trackedItems) {
+    const raws = rawPrerequisitesByItemId.get(item.id) || [];
+    if (raws.length === 0) continue;
+
+    const linkedPrNumberSet = new Set(
+      item.linkedPrs.map((pr) => `${(pr.repoName || item.repoName).toLowerCase()}#${pr.number}`),
+    );
+    const deduped = new Map<string, TaskPrerequisite>();
+
+    for (const raw of raws) {
+      if (raw.ref) {
+        const repoMeta = resolveRepoForRef(raw.ref, item.repoId);
+        // Ignore unresolvable cross-repo shorthand like "foo#12" where foo is not a known repo
+        if (!repoMeta && raw.ref.repoName && !raw.ref.owner) continue;
+
+        const targetRepoName = repoMeta?.name || raw.ref.repoName || item.repoName;
+        const targetRepoLower = targetRepoName.toLowerCase();
+
+        // Skip self-reference to this item or to an implementing PR already attached to this item
+        if (
+          item.number !== null &&
+          raw.ref.number === item.number &&
+          targetRepoLower === item.repoName.toLowerCase()
+        ) {
+          continue;
+        }
+        if (linkedPrNumberSet.has(`${targetRepoLower}#${raw.ref.number}`)) {
+          continue;
+        }
+
+        const matchedTracked = findTrackedItemForRef(raw.ref, item.repoId);
+        const matchedPrId = !matchedTracked ? resolveKnownPrId(raw.ref, item.repoId) : null;
+        const matchedPr = matchedPrId ? fullPrById.get(matchedPrId) || null : null;
+        const extKey =
+          repoMeta?.owner && targetRepoName
+            ? `${repoMeta.owner.toLowerCase()}/${targetRepoLower}#${raw.ref.number}`
+            : null;
+        const matchedExternal =
+          !matchedTracked && !matchedPr && extKey ? resolvedExternalRefs.get(extKey) || null : null;
+
+        let refType: 'issue' | 'pull_request' =
+          raw.ref.kind === 'pull_request' ? 'pull_request' : 'issue';
+        let label = raw.textLabel || `${refType === 'pull_request' ? 'PR ' : ''}#${raw.ref.number}`;
+        let refUrl = sanitizeHttpsUrl(raw.ref.rawUrl);
+        let status: TaskPrerequisite['status'] = raw.statusHint;
+        let linkedItemId: string | null = null;
+        let resolvedRepoName = targetRepoName;
+
+        if (matchedTracked) {
+          refType = matchedTracked.kind === 'pull_request' ? 'pull_request' : 'issue';
+          label = matchedTracked.title;
+          refUrl = matchedTracked.url;
+          status = matchedTracked.pendingKind === 'completed' ? 'done' : 'open';
+          linkedItemId = matchedTracked.id;
+          resolvedRepoName = matchedTracked.repoName;
+        } else if (matchedPr) {
+          refType = 'pull_request';
+          label = matchedPr.title;
+          refUrl = sanitizeHttpsUrl(matchedPr.url);
+          status = matchedPr.state === 'OPEN' ? 'open' : 'done';
+          resolvedRepoName = matchedPr.repository?.name || targetRepoName;
+        } else if (matchedExternal) {
+          refType = matchedExternal.kind;
+          label = matchedExternal.title;
+          refUrl = matchedExternal.url;
+          status = matchedExternal.state === 'OPEN' ? 'open' : 'done';
+          resolvedRepoName = matchedExternal.repoName;
+        } else if (repoMeta?.nameWithOwner && !refUrl) {
+          const seg = refType === 'pull_request' ? 'pull' : 'issues';
+          refUrl = sanitizeHttpsUrl(
+            `https://github.com/${repoMeta.nameWithOwner}/${seg}/${raw.ref.number}`,
+          );
+        }
+
+        const key = `ref:${resolvedRepoName.toLowerCase()}#${raw.ref.number}`;
+        const candidate: TaskPrerequisite = {
+          id: `${item.id}:${key}`,
+          label,
+          refType,
+          refNumber: raw.ref.number,
+          refRepoName: resolvedRepoName,
+          refUrl,
+          linkedItemId,
+          status,
+          source: raw.source,
+          fromCodeReview: raw.fromCodeReview,
+          notedBy: raw.notedBy,
+          notedAt: raw.notedAt,
+          sourcePrNumber: raw.sourcePrNumber,
+        };
+
+        const existing = deduped.get(key);
+        if (!existing) {
+          deduped.set(key, candidate);
+        } else {
+          const preferNext = sourcePriority(candidate.source) > sourcePriority(existing.source);
+          deduped.set(key, {
+            ...(preferNext ? candidate : existing),
+            fromCodeReview: existing.fromCodeReview || candidate.fromCodeReview,
+            linkedItemId: existing.linkedItemId || candidate.linkedItemId,
+            refUrl: existing.refUrl || candidate.refUrl,
+            notedBy: candidate.fromCodeReview
+              ? candidate.notedBy || existing.notedBy
+              : existing.notedBy || candidate.notedBy,
+            notedAt: candidate.fromCodeReview
+              ? candidate.notedAt || existing.notedAt
+              : existing.notedAt || candidate.notedAt,
+            sourcePrNumber: existing.sourcePrNumber ?? candidate.sourcePrNumber,
+          });
+        }
+      } else if (raw.textLabel) {
+        const normalizedTextKey = `text:${raw.textLabel
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .trim()}`;
+        if (normalizedTextKey.length <= 6) continue;
+
+        const candidate: TaskPrerequisite = {
+          id: `${item.id}:${normalizedTextKey.slice(0, 64)}`,
+          label: raw.textLabel,
+          refType: 'text',
+          refNumber: null,
+          refRepoName: null,
+          refUrl: null,
+          linkedItemId: null,
+          status: raw.statusHint,
+          source: raw.source,
+          fromCodeReview: raw.fromCodeReview,
+          notedBy: raw.notedBy,
+          notedAt: raw.notedAt,
+          sourcePrNumber: raw.sourcePrNumber,
+        };
+
+        const existing = deduped.get(normalizedTextKey);
+        if (!existing) {
+          deduped.set(normalizedTextKey, candidate);
+        } else {
+          deduped.set(normalizedTextKey, {
+            ...existing,
+            fromCodeReview: existing.fromCodeReview || candidate.fromCodeReview,
+            status:
+              existing.status === 'done' || candidate.status === 'done'
+                ? 'done'
+                : existing.status === 'open' || candidate.status === 'open'
+                  ? 'open'
+                  : 'unknown',
+          });
+        }
+      }
+    }
+
+    item.prerequisites = Array.from(deduped.values()).sort((a, b) => {
+      const sDiff = statusRank(a.status) - statusRank(b.status);
+      if (sDiff !== 0) return sDiff;
+      if (a.fromCodeReview !== b.fromCodeReview) return a.fromCodeReview ? -1 : 1;
+      return sourcePriority(b.source) - sourcePriority(a.source);
     });
   }
 

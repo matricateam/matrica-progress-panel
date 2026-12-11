@@ -695,6 +695,9 @@ export default function App() {
           ...item.requestersWaiting.map((p) => `${p.displayName} ${p.handle || ''}`),
           ...item.assignees.map((p) => `${p.displayName} ${p.handle || ''}`),
           ...item.linkedPrs.map((pr) => `#${pr.number} ${pr.title}`),
+          ...(item.prerequisites ?? []).map(
+            (pr) => `${pr.refNumber != null ? `#${pr.refNumber}` : ''} ${pr.label}`,
+          ),
         ]
           .join(' ')
           .toLowerCase();
@@ -1369,6 +1372,10 @@ export default function App() {
                   items={filteredItems}
                   allPendingItems={data.items}
                   onSelectItem={setSelectedItem}
+                  onSelectItemById={(id) => {
+                    const found = itemsById.get(id);
+                    if (found) setSelectedItem(found);
+                  }}
                   onFocusPerson={(pid) => setSelectedPersonId(pid)}
                   onViewPersonWaitingFor={(pid) => {
                     setSelectedPersonId(pid);
@@ -1380,6 +1387,10 @@ export default function App() {
                 <WaitingForView
                   items={filteredItems}
                   onSelectItem={setSelectedItem}
+                  onSelectItemById={(id) => {
+                    const found = itemsById.get(id);
+                    if (found) setSelectedItem(found);
+                  }}
                   onFocusPerson={(pid) => setSelectedPersonId(pid)}
                   selectedPersonId={selectedPersonId}
                 />
@@ -1388,6 +1399,10 @@ export default function App() {
                   repositories={visibleRepos}
                   items={filteredItems}
                   onSelectItem={setSelectedItem}
+                  onSelectItemById={(id) => {
+                    const found = itemsById.get(id);
+                    if (found) setSelectedItem(found);
+                  }}
                   onSelectRepo={(rid) => {
                     setSelectedRepoId(rid);
                     setViewMode('action_by');
@@ -1397,6 +1412,10 @@ export default function App() {
                 <AllItemsTableView
                   items={filteredItems}
                   onSelectItem={setSelectedItem}
+                  onSelectItemById={(id) => {
+                    const found = itemsById.get(id);
+                    if (found) setSelectedItem(found);
+                  }}
                 />
               )}
             </div>
@@ -1410,7 +1429,14 @@ export default function App() {
         onInspect={handleInspectNotification}
       />
 
-      <ItemDetailDrawer item={selectedItem} onClose={() => setSelectedItem(null)} />
+      <ItemDetailDrawer
+        item={selectedItem}
+        onClose={() => setSelectedItem(null)}
+        onSelectItemById={(id) => {
+          const found = itemsById.get(id);
+          if (found) setSelectedItem(found);
+        }}
+      />
     </div>
   );
 }

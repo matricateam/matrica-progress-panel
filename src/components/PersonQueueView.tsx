@@ -8,11 +8,13 @@ import {
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
+import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
 
 interface PersonQueueViewProps {
   items: TrackedItem[];
   allPendingItems: TrackedItem[];
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
   onFocusPerson: (personId: string) => void;
   onViewPersonWaitingFor: (personId: string) => void;
   selectedPersonId: string | null;
@@ -30,10 +32,12 @@ function ItemRow({
   item,
   currentPersonId,
   onSelectItem,
+  onSelectItemById,
 }: {
   item: TrackedItem;
   currentPersonId?: string;
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
 }) {
   const meta = PENDING_KIND_META[item.pendingKind];
   const openPr = item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
@@ -105,6 +109,12 @@ function ItemRow({
               </>
             )}
           </div>
+
+          <TaskPrerequisitesInline
+            prerequisites={item.prerequisites}
+            currentRepoName={item.repoName}
+            onInspectLinkedItem={onSelectItemById}
+          />
         </div>
 
         <div className="flex items-center gap-4 shrink-0">
@@ -157,6 +167,7 @@ export function PersonQueueView({
   items,
   allPendingItems,
   onSelectItem,
+  onSelectItemById,
   onFocusPerson,
   onViewPersonWaitingFor,
   selectedPersonId,
@@ -313,6 +324,7 @@ export function PersonQueueView({
                       item={item}
                       currentPersonId={group.person.id}
                       onSelectItem={onSelectItem}
+                      onSelectItemById={onSelectItemById}
                     />
                   ))}
                 </ul>
@@ -339,6 +351,7 @@ export function PersonQueueView({
                       item={item}
                       currentPersonId={group.person.id}
                       onSelectItem={onSelectItem}
+                      onSelectItemById={onSelectItemById}
                     />
                   ))}
                 </ul>
@@ -353,6 +366,7 @@ export function PersonQueueView({
                     item={item}
                     currentPersonId={group.person.id}
                     onSelectItem={onSelectItem}
+                    onSelectItemById={onSelectItemById}
                   />
                 ))}
               </ul>
@@ -380,7 +394,12 @@ export function PersonQueueView({
           </div>
           <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
             {activeUnassignedItems.map((item) => (
-              <ItemRow key={`unassigned-${item.id}`} item={item} onSelectItem={onSelectItem} />
+              <ItemRow
+                key={`unassigned-${item.id}`}
+                item={item}
+                onSelectItem={onSelectItem}
+                onSelectItemById={onSelectItemById}
+              />
             ))}
           </ul>
         </section>
@@ -401,7 +420,12 @@ export function PersonQueueView({
           </div>
           <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
             {backlogOrBlockedItems.map((item) => (
-              <ItemRow key={`backlog-${item.id}`} item={item} onSelectItem={onSelectItem} />
+              <ItemRow
+                key={`backlog-${item.id}`}
+                item={item}
+                onSelectItem={onSelectItem}
+                onSelectItemById={onSelectItemById}
+              />
             ))}
           </ul>
         </section>

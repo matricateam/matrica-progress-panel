@@ -127,3 +127,26 @@ export function getWaitingAgeHours(isoDate: string): number {
   if (Number.isNaN(ts)) return 0;
   return Math.max(0, (Date.now() - ts) / 3_600_000);
 }
+
+export function formatPrerequisiteSource(
+  source: import('../types').PrerequisiteSource,
+  sourcePrNumber?: number | null,
+): string {
+  switch (source) {
+    case 'github_blocked_by':
+      return 'بلاکر ثبت‌شده در گیتهاب';
+    case 'code_review':
+      return sourcePrNumber ? `کد ریویو PR #${sourcePrNumber}` : 'کد ریویو';
+    case 'pr_stack':
+      return sourcePrNumber ? `برنچ پایه PR #${sourcePrNumber}` : 'برنچ پایه PR';
+    case 'pr_body':
+      return sourcePrNumber ? `توضیحات PR #${sourcePrNumber}` : 'توضیحات PR';
+    case 'issue_body':
+      return 'توضیحات ایشو';
+    case 'issue_comment':
+      return 'کامنت ایشو';
+    case 'project_field':
+      return 'فیلد پروژه';
+  }
+}
+

@@ -35,6 +35,33 @@ export interface PrReviewSummary {
   reviewer: PersonInfo | null;
 }
 
+export type PrerequisiteSource =
+  | 'github_blocked_by'
+  | 'project_field'
+  | 'issue_body'
+  | 'issue_comment'
+  | 'pr_body'
+  | 'pr_stack'
+  | 'code_review';
+
+export type PrerequisiteStatus = 'open' | 'done' | 'unknown';
+
+export interface TaskPrerequisite {
+  id: string;
+  label: string;
+  refType: 'issue' | 'pull_request' | 'text';
+  refNumber?: number | null;
+  refRepoName?: string | null;
+  refUrl?: string | null;
+  linkedItemId?: string | null;
+  status: PrerequisiteStatus;
+  source: PrerequisiteSource;
+  fromCodeReview: boolean;
+  notedBy?: PersonInfo | null;
+  notedAt?: string | null;
+  sourcePrNumber?: number | null;
+}
+
 export interface LinkedPullRequest {
   id: string;
   number: number;
@@ -50,6 +77,7 @@ export interface LinkedPullRequest {
   latestCommitAt: string | null;
   createdAt: string;
   updatedAt: string;
+  linkSource?: 'github' | 'description';
 }
 
 export interface ProjectRepo {
@@ -80,6 +108,7 @@ export interface TrackedItem {
   assignees: PersonInfo[];
   author: PersonInfo | null;
   linkedPrs: LinkedPullRequest[];
+  prerequisites: TaskPrerequisite[];
   pendingKind: PendingKind;
   pendingCategory: PendingCategory;
   waitingOn: PersonInfo[];

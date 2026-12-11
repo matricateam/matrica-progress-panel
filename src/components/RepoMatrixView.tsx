@@ -7,11 +7,13 @@ import {
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
+import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
 
 interface RepoMatrixViewProps {
   repositories: ProjectRepo[];
   items: TrackedItem[];
   onSelectItem: (item: TrackedItem) => void;
+  onSelectItemById?: (itemId: string) => void;
   onSelectRepo: (repoId: string) => void;
 }
 
@@ -19,6 +21,7 @@ export function RepoMatrixView({
   repositories,
   items,
   onSelectItem,
+  onSelectItemById,
   onSelectRepo,
 }: RepoMatrixViewProps) {
   const itemsByRepo = new Map<string, TrackedItem[]>();
@@ -160,6 +163,12 @@ export function RepoMatrixView({
                             </>
                           )}
                         </div>
+
+                        <TaskPrerequisitesInline
+                          prerequisites={item.prerequisites}
+                          currentRepoName={item.repoName}
+                          onInspectLinkedItem={onSelectItemById}
+                        />
                       </div>
 
                       <div className="flex items-center gap-4 shrink-0">

@@ -1,9 +1,20 @@
 import { useEffect } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ArrowUpLeft, Check, Clock, GitPullRequest, X } from 'lucide-react';
+import {
+  ArrowUpLeft,
+  Check,
+  CheckCircle2,
+  Circle,
+  CircleAlert,
+  Clock,
+  GitPullRequest,
+  ListChecks,
+  X,
+} from 'lucide-react';
 import type { TrackedItem } from '../types';
 import {
   PENDING_KIND_META,
+  formatPrerequisiteSource,
   formatRelativePersianTime,
   isSafeExternalUrl,
 } from '../utils/formatters';
@@ -12,6 +23,7 @@ import { PersonAvatar } from './PersonAvatar';
 interface ItemDetailDrawerProps {
   item: TrackedItem | null;
   onClose: () => void;
+  onSelectItemById?: (itemId: string) => void;
 }
 
 function reviewStateLabel(state: string): { label: string; colorClass: string } {
@@ -27,7 +39,11 @@ function reviewStateLabel(state: string): { label: string; colorClass: string } 
   }
 }
 
-export function ItemDetailDrawer({ item, onClose }: ItemDetailDrawerProps) {
+export function ItemDetailDrawer({
+  item,
+  onClose,
+  onSelectItemById,
+}: ItemDetailDrawerProps) {
   useEffect(() => {
     if (!item) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -241,6 +257,136 @@ export function ItemDetailDrawer({ item, onClose }: ItemDetailDrawerProps) {
                 </div>
               )}
 
+              {/* Task Prerequisites & Dependencies (including post-Code-Review dependencies) */}
+              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+                    <ListChecks className="w-3.5 h-3.5" />
+                    <span>پیش‌نیازهای انجام تسک ({(item.prerequisites ?? []).length})</span>
+                  </h3>
+                  {(item.prerequisites ?? []).some((p) => p.fromCodeReview) && (
+                    <span className="text-[11px] font-medium text-violet-700 dark:text-violet-400">
+                      شامل وابستگی از کد ریویو
+                    </span>
+                  )}
+                </div>
+
+                {(item.prerequisites ?? []).length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
+                    پیش‌نیازی در توضیحات ایشو، Pull Request، کامنت‌ها یا کد ریویو برای این تسک ثبت نشده است.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                    {(item.prerequisites ?? []).map((prereq) => {
+                      const isDone = prereq.status === 'done';
+                      const isOpen = prereq.status === 'open';
+                      const showRepo =
+                        prereq.refRepoName &&
+                        prereq.refRepoName.toLowerCase() !== item.repoName.toLowerCase();
+                      const refLabel =
+                        prereq.refNumber != null
+                          ? `${showRepo ? `${prereq.refRepoName}` : ''}${prereq.refType === 'pull_request' ? 'PR #' : '#'}${prereq.refNumber}`
+                          : null;
+
+                      return (
+                        <li key={prereq.id} className="py-3 space-y-1.5">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2 min-w-0">
+                              {isDone ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                              ) : isOpen ? (
+                                <CircleAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                              ) : (
+                                <Circle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-1" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap text-sm">
+                                  {refLabel && (
+                                    <span
+                                      dir="ltr"
+                                      className="font-mono text-xs font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                                    >
+                                      {refLabel}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`font-medium break-words ${
+                                      isDone
+                                        ? 'text-slate-400 dark:text-slate-500 line-through'
+                                        : 'text-slate-900 dark:text-slate-100'
+                                    }`}
+                                  >
+                                    {prereq.label}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex items-center gap-2 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+                                  <span
+                                    className={
+                                      isDone
+                                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                        : isOpen
+                                          ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                          : 'text-slate-500 dark:text-slate-400'
+                                    }
+                                  >
+                                    {isDone ? 'انجام شده' : isOpen ? 'باز (پیش‌نیاز فعال)' : 'ثبت‌شده در متن'}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span
+                                    className={
+                                      prereq.fromCodeReview
+                                        ? 'text-violet-700 dark:text-violet-400 font-medium'
+                                        : ''
+                                    }
+                                  >
+                                    {formatPrerequisiteSource(prereq.source, prereq.sourcePrNumber)}
+                                  </span>
+                                  {prereq.notedBy && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>توسط {prereq.notedBy.displayName}</span>
+                                    </>
+                                  )}
+                                  {prereq.notedAt && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{formatRelativePersianTime(prereq.notedAt)}</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {prereq.linkedItemId && onSelectItemById && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectItemById(prereq.linkedItemId!)}
+                                  className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                                >
+                                  مشاهده تسک
+                                </button>
+                              )}
+                              {isSafeExternalUrl(prereq.refUrl) && (
+                                <a
+                                  href={prereq.refUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                  aria-label={`باز کردن پیش‌نیاز ${prereq.label} در گیتهاب`}
+                                >
+                                  <ArrowUpLeft className="w-4 h-4" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+
               <div className="pt-5 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-4 text-sm">
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">وضعیت در پروژه</div>
@@ -317,12 +463,20 @@ export function ItemDetailDrawer({ item, onClose }: ItemDetailDrawerProps) {
                                 </span>
                                 <span className="truncate">{pr.title}</span>
                               </div>
-                              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-1">
+                              <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 dark:text-slate-400 mt-1">
                                 <span>{pr.isDraft ? 'پیش‌نویس (Draft)' : pr.state}</span>
                                 {pr.author && (
                                   <>
                                     <span aria-hidden="true">·</span>
                                     <span>نویسنده: {pr.author.displayName}</span>
+                                  </>
+                                )}
+                                {pr.linkSource === 'description' && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-blue-600 dark:text-blue-400 font-medium">
+                                      متصل‌شده از توضیحات
+                                    </span>
                                   </>
                                 )}
                               </div>
