@@ -58,7 +58,7 @@ function TableRowHoverPreview({ preview }: { preview: HoverPreviewState | null }
             ...(preview.top !== null ? { top: preview.top } : {}),
             ...(preview.bottom !== null ? { bottom: preview.bottom } : {}),
           }}
-          className="pointer-events-none z-40 rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-white/85 dark:bg-slate-900/80 backdrop-blur-xl shadow-xl shadow-slate-900/10 dark:shadow-2xl dark:shadow-black/60 overflow-hidden"
+          className="pointer-events-none z-40 rounded-xl border border-slate-200/70 dark:border-slate-600/50 ring-1 ring-white/50 dark:ring-white/10 bg-white/60 dark:bg-slate-900/45 backdrop-blur-xs shadow-xl shadow-slate-900/10 dark:shadow-2xl dark:shadow-black/65 overflow-hidden"
         >
           <HoverPreviewBody item={preview.item} />
         </motion.div>
@@ -88,7 +88,7 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
   return (
     <div dir="rtl" className="text-right">
       {/* Header row styled like the table header/row */}
-      <div className="px-4 py-3 border-b border-slate-200/80 dark:border-slate-800/80 bg-slate-50/55 dark:bg-slate-900/50 flex items-start justify-between gap-6">
+      <div className="px-4 py-3 border-b border-slate-200/60 dark:border-slate-700/50 bg-slate-50/25 dark:bg-slate-950/20 flex items-start justify-between gap-6">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-baseline gap-2 flex-wrap">
             {item.number !== null && (
@@ -149,7 +149,7 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
       </div>
 
       {/* Wide multi-column strip mirroring the table columns */}
-      <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-slate-200/80 dark:divide-slate-800/80 text-xs">
+      <div className="grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-slate-200/60 dark:divide-slate-700/50 text-xs">
         {/* Column: منتظر اقدام چه کسی */}
         <div className="md:col-span-3 p-3.5 space-y-2">
           <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
