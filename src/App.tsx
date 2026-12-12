@@ -580,9 +580,11 @@ export default function App() {
     };
   }, [loadProjectStatus]);
 
-  // Stall watchdog & wake/reconnect recovery: always active while authenticated, even if auto-sync is paused
+  // Stall watchdog & wake/reconnect recovery: active unless explicitly unauthenticated
+  const canAutoRecover = authStatus === null || authStatus.authenticated;
+
   useEffect(() => {
-    if (!authStatus?.authenticated) return;
+    if (!canAutoRecover) return;
 
     const clearStalledInFlight = () => {
       const now = Date.now();
@@ -638,11 +640,11 @@ export default function App() {
       window.removeEventListener('focus', handleWakeOrReconnect);
       window.removeEventListener('online', handleOnline);
     };
-  }, [authStatus?.authenticated, autoSyncEnabled, rateLimitResetAt, loadProjectStatus]);
+  }, [canAutoRecover, autoSyncEnabled, rateLimitResetAt, loadProjectStatus]);
 
   // 30-second wall-clock automatic sync timer
   useEffect(() => {
-    if (!autoSyncEnabled || !authStatus?.authenticated) return;
+    if (!autoSyncEnabled || !canAutoRecover) return;
 
     const tick = () => {
       const now = Date.now();
@@ -685,7 +687,7 @@ export default function App() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [autoSyncEnabled, authStatus?.authenticated, rateLimitResetAt, loadProjectStatus]);
+  }, [autoSyncEnabled, canAutoRecover, rateLimitResetAt, loadProjectStatus]);
 
   const handleToggleSound = () => {
     unlockNotificationAudio();
@@ -1144,7 +1146,7 @@ export default function App() {
               <div className="pt-2 flex items-center gap-3 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => loadProjectStatus({ forceRefresh: false, silent: false })}
+                  onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
                   className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer"
                 >
                   تلاش مجدد
@@ -1284,21 +1286,25 @@ export default function App() {
                     </div>
                     <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
                       {autoSyncEnabled
-                        ? `همگام‌سازی بعدی: ${secondsUntilSync} ثانیه`
+                        ? secondsUntilSync > 0
+                          ? `همگام‌سازی بعدی: ${secondsUntilSync} ثانیه`
+                          : 'در حال همگام‌سازی...'
                         : 'متوقف شده'}
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => {
-                      setAutoSyncEnabled((prev) => {
-                        const next = !prev;
-                        if (next) {
-                          nextSyncAtRef.current = Date.now() + AUTO_SYNC_SECONDS * 1000;
-                          setSecondsUntilSync(AUTO_SYNC_SECONDS);
-                        }
-                        return next;
-                      });
+                      const next = !autoSyncEnabled;
+                      if (next) {
+                        const fetchedMs = data?.fetchedAt ? new Date(data.fetchedAt).getTime() : 0;
+                        const isDue = !Number.isFinite(fetchedMs) || Date.now() - fetchedMs >= 25_000;
+                        nextSyncAtRef.current = isDue
+                          ? Date.now()
+                          : Date.now() + AUTO_SYNC_SECONDS * 1000;
+                        setSecondsUntilSync(isDue ? 0 : AUTO_SYNC_SECONDS);
+                      }
+                      setAutoSyncEnabled(next);
                     }}
                     aria-label={autoSyncEnabled ? 'توقف بروزرسانی خودکار' : 'شروع بروزرسانی خودکار'}
                     className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
@@ -1468,7 +1474,7 @@ export default function App() {
                       {backlogBlockedTotal}
                     </span>
                     <span className="text-xs text-slate-400 dark:text-slate-500">
-                      آخرین همگام‌سازی {formatClockTime(data.fetchedAt)}
+                      آخرین همگام‌سازی {formatClockTime(data.fetchedAt, true)}
                     </span>
                   </div>
                 </div>

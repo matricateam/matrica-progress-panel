@@ -109,12 +109,13 @@ export function formatShortDuration(isoDate: string): string {
   return `${days}d`;
 }
 
-export function formatClockTime(isoDate: string): string {
+export function formatClockTime(isoDate: string, includeSeconds = false): string {
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) return '—';
   return date.toLocaleTimeString('fa-IR', {
     hour: '2-digit',
     minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
   });
 }
 

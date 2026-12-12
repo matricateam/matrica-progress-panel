@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import path from 'node:path';
 import express from 'express';
-import { handleApiRequest } from './server/apiHandler.ts';
 import type { OAuthRuntimeEnv } from './server/oauthHelpers.ts';
 
 const app = express();
@@ -60,6 +59,16 @@ async function sendWebResponse(res: express.Response, webRes: Response): Promise
   res.send(body);
 }
 
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ status: 'ok' });
+});
+
+const apiHandlerPromise = import('./server/apiHandler.ts');
+apiHandlerPromise.catch((err) => {
+  console.error('Failed to load API handler:', err);
+});
+
 app.use(async (req, res, next) => {
   if (!req.path.startsWith('/api/') && req.path !== '/auth/callback' && req.path !== '/auth/callback/') {
     next();
@@ -67,6 +76,7 @@ app.use(async (req, res, next) => {
   }
 
   try {
+    const { handleApiRequest } = await apiHandlerPromise;
     const webReq = toWebRequest(req);
     const webRes = await handleApiRequest(webReq, getRuntimeEnv());
     if (!webRes) {
@@ -79,31 +89,40 @@ app.use(async (req, res, next) => {
   }
 });
 
-async function startServer() {
-  const port = Number(process.env['PORT'] || 3000);
-  if (process.env['NODE_ENV'] !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
+if (process.env['NODE_ENV'] !== 'production') {
+  const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+    createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve('dist');
-    app.use(express.static(distPath));
-    app.get(/.*/, (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-  }
-  const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${port}`);
+    }),
+  );
+  vitePromise.catch((err) => {
+    console.error('Failed to initialize Vite dev server:', err);
   });
 
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-  };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  app.use(async (req, res, next) => {
+    try {
+      const vite = await vitePromise;
+      vite.middlewares(req, res, next);
+    } catch (err) {
+      next(err);
+    }
+  });
+} else {
+  const distPath = path.resolve('dist');
+  app.use(express.static(distPath));
+  app.get(/.*/, (_req, res) => {
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
 }
 
-startServer();
+const port = Number(process.env['PORT'] || 3000);
+const server = app.listen(port, '0.0.0.0', () => {
+  console.log(`Server listening on http://0.0.0.0:${port}`);
+});
+
+const shutdown = () => {
+  server.close(() => process.exit(0));
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

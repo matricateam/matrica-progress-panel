@@ -1141,7 +1141,7 @@ query ProjectFingerprint($projectId: ID!, $cursor: String, $includeRepos: Boolea
       repositories(first: 30) @include(if: $includeRepos) {
         nodes {
           id
-          pullRequests(first: 20, states: OPEN) {
+          pullRequests(first: 20, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
             nodes {
               id
               updatedAt
@@ -1201,7 +1201,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
             name
             color
           }
-          pullRequests(first: 20, states: OPEN) {
+          pullRequests(first: 20, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
             nodes {
               id
             }
@@ -4758,6 +4758,7 @@ export async function fetchGitHubProjectStatus(
   requestPromise = (async () => {
     try {
       // Fast delta check for background auto-syncs when a recent full snapshot exists
+      let fpChanged = false;
       if (
         !forceRefresh &&
         cached &&
@@ -4799,6 +4800,7 @@ export async function fetchGitHubProjectStatus(
           });
           return refreshedSnapshot;
         }
+        fpChanged = Boolean(fpCheck && fpCheck.fingerprint !== cached.fingerprint);
       }
 
       const { result, tracker, fingerprint } = await fetchGitHubProjectStatusUncached(
@@ -4807,7 +4809,7 @@ export async function fetchGitHubProjectStatus(
         cacheKey,
         ownerLoginOverride,
         syncController.signal,
-        forceRefresh,
+        forceRefresh || fpChanged,
       );
       const completedAt = Date.now();
       const ttlMs =
