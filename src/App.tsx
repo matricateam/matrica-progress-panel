@@ -48,8 +48,8 @@ type SortMode = 'oldest_waiting' | 'recent_updated' | 'repo';
 
 const AUTO_SYNC_SECONDS = 30;
 const AUTH_FETCH_TIMEOUT_MS = 12_000;
-const STATUS_FETCH_TIMEOUT_MS = 35_000;
-const IN_FLIGHT_WATCHDOG_MS = 45_000;
+const STATUS_FETCH_TIMEOUT_MS = 40_000;
+const IN_FLIGHT_WATCHDOG_MS = 48_000;
 const SNAPSHOT_STORAGE_KEY = 'riton-last-project-snapshot-v1';
 const BASE_TITLE = 'Riton Hackathon ID 2026 — وضعیت موارد در انتظار';
 
@@ -396,8 +396,8 @@ export default function App() {
       }
 
       try {
-        // Skip redundant /api/auth/status round-trip on silent background ticks once authenticated
-        if (!silent || !isAuthenticatedRef.current) {
+        // Skip redundant /api/auth/status round-trip once authenticated; /api/project-status returns 401 if session expires
+        if (!isAuthenticatedRef.current) {
           const { response: authRes, data: authJson } =
             await fetchJsonWithTimeout<AuthStatusResponse>(
               '/api/auth/status',
@@ -437,7 +437,6 @@ export default function App() {
               authenticated: false,
               authMode: 'none',
               oauthConfigured: Boolean(payload.oauthConfigured ?? prev?.oauthConfigured),
-              user: null,
             }));
             setData(null);
             prevItemsRef.current = null;
@@ -447,8 +446,13 @@ export default function App() {
           }
 
           if (payload.code === 'RATE_LIMITED') {
-            if (payload.resetAt) {
-              setRateLimitResetAt(payload.resetAt);
+            const fallbackResetIso = payload.resetAt || new Date(Date.now() + 60_000).toISOString();
+            setRateLimitResetAt(fallbackResetIso);
+            const resetMs = new Date(fallbackResetIso).getTime();
+            if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+              const waitSeconds = Math.ceil((resetMs - Date.now()) / 1000);
+              nextSyncAtRef.current = resetMs;
+              setSecondsUntilSync(waitSeconds);
             }
             setErrorCode('RATE_LIMITED');
             setErrorMessage(payload.error || 'سهمیه درخواست‌های گیتهاب موقتاً تکمیل شده است.');
@@ -476,7 +480,6 @@ export default function App() {
           return;
         }
 
-        consecutiveFailuresRef.current = 0;
         isAuthenticatedRef.current = true;
 
         if (prevItemsRef.current !== null) {
@@ -486,15 +489,39 @@ export default function App() {
           }
         }
         prevItemsRef.current = payload.items;
-        saveCachedSnapshot(payload);
+
+        if (payload.isStale) {
+          consecutiveFailuresRef.current += 1;
+          const isRateLimited = payload.rateLimit?.remaining === 0;
+          if (isRateLimited && payload.rateLimit?.resetAt) {
+            setRateLimitResetAt(payload.rateLimit.resetAt);
+            const resetMs = new Date(payload.rateLimit.resetAt).getTime();
+            if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+              nextSyncAtRef.current = resetMs;
+              setSecondsUntilSync(Math.ceil((resetMs - Date.now()) / 1000));
+            }
+          } else {
+            const retrySeconds = Math.min(60, AUTO_SYNC_SECONDS + consecutiveFailuresRef.current * 10);
+            nextSyncAtRef.current = Date.now() + retrySeconds * 1000;
+            setSecondsUntilSync(retrySeconds);
+          }
+          setErrorCode(isRateLimited ? 'RATE_LIMITED' : 'API_ERROR');
+          setErrorMessage(
+            payload.staleReason ||
+              'دریافت اطلاعات تازه از گیتهاب ناموفق بود؛ آخرین وضعیت ذخیره‌شده نمایش داده می‌شود.',
+          );
+        } else {
+          consecutiveFailuresRef.current = 0;
+          saveCachedSnapshot(payload);
+          setErrorCode(null);
+          setErrorMessage(null);
+          setRateLimitResetAt(null);
+          nextSyncAtRef.current = Date.now() + AUTO_SYNC_SECONDS * 1000;
+          setSecondsUntilSync(AUTO_SYNC_SECONDS);
+        }
 
         setData(payload);
         setForceOAuthView(false);
-        setErrorCode(null);
-        setErrorMessage(null);
-        setRateLimitResetAt(null);
-        nextSyncAtRef.current = Date.now() + AUTO_SYNC_SECONDS * 1000;
-        setSecondsUntilSync(AUTO_SYNC_SECONDS);
 
         setSelectedItem((current) => {
           if (!current) return null;
@@ -553,14 +580,73 @@ export default function App() {
     };
   }, [loadProjectStatus]);
 
-  // 30-second wall-clock automatic sync timer with stall watchdog & wake/reconnect self-healing
+  // Stall watchdog & wake/reconnect recovery: always active while authenticated, even if auto-sync is paused
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+
+    const clearStalledInFlight = () => {
+      const now = Date.now();
+      if (inFlightRef.current && now - inFlightStartedAtRef.current >= IN_FLIGHT_WATCHDOG_MS) {
+        activeControllerRef.current?.abort();
+        activeControllerRef.current = null;
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+      }
+    };
+
+    const watchdogTimer = window.setInterval(clearStalledInFlight, 2000);
+
+    const handleWakeOrReconnect = () => {
+      clearStalledInFlight();
+      if (autoSyncEnabled) {
+        if (consecutiveFailuresRef.current > 0 || !navigator.onLine) {
+          nextSyncAtRef.current = Math.min(nextSyncAtRef.current, Date.now());
+        }
+        const now = Date.now();
+        if (rateLimitResetAt) {
+          const resetMs = new Date(rateLimitResetAt).getTime();
+          if (Number.isFinite(resetMs) && now < resetMs) return;
+          setRateLimitResetAt(null);
+        }
+        if (!inFlightRef.current && nextSyncAtRef.current <= now) {
+          nextSyncAtRef.current = now + AUTO_SYNC_SECONDS * 1000;
+          setSecondsUntilSync(AUTO_SYNC_SECONDS);
+          void loadProjectStatus({ forceRefresh: false, silent: true });
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        handleWakeOrReconnect();
+      }
+    };
+
+    const handleOnline = () => {
+      nextSyncAtRef.current = Date.now();
+      handleWakeOrReconnect();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWakeOrReconnect);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.clearInterval(watchdogTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWakeOrReconnect);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [authStatus?.authenticated, autoSyncEnabled, rateLimitResetAt, loadProjectStatus]);
+
+  // 30-second wall-clock automatic sync timer
   useEffect(() => {
     if (!autoSyncEnabled || !authStatus?.authenticated) return;
 
     const tick = () => {
       const now = Date.now();
 
-      // Watchdog: never allow a stalled request to permanently block future syncs
       if (inFlightRef.current && now - inFlightStartedAtRef.current >= IN_FLIGHT_WATCHDOG_MS) {
         activeControllerRef.current?.abort();
         activeControllerRef.current = null;
@@ -596,36 +682,8 @@ export default function App() {
 
     const timer = window.setInterval(tick, 1000);
 
-    const handleVisibilityChange = () => {
-      if (!document.hidden) {
-        if (consecutiveFailuresRef.current > 0) {
-          nextSyncAtRef.current = Math.min(nextSyncAtRef.current, Date.now());
-        }
-        tick();
-      }
-    };
-
-    const handleFocus = () => {
-      if (consecutiveFailuresRef.current > 0) {
-        nextSyncAtRef.current = Math.min(nextSyncAtRef.current, Date.now());
-      }
-      tick();
-    };
-
-    const handleOnline = () => {
-      nextSyncAtRef.current = Date.now();
-      tick();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleFocus);
-    window.addEventListener('online', handleOnline);
-
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('online', handleOnline);
     };
   }, [autoSyncEnabled, authStatus?.authenticated, rateLimitResetAt, loadProjectStatus]);
 

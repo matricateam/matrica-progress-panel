@@ -187,6 +187,13 @@ export interface ProjectSummary {
   completedCount: number;
 }
 
+export interface ProjectRateLimitInfo {
+  limit: number | null;
+  remaining: number | null;
+  used: number | null;
+  resetAt: string | null;
+}
+
 export interface ProjectStatusResponse {
   projectTitle: string;
   projectUrl: string | null;
@@ -195,6 +202,9 @@ export interface ProjectStatusResponse {
   repositories: ProjectRepo[];
   items: TrackedItem[];
   summary: ProjectSummary;
+  rateLimit?: ProjectRateLimitInfo | null;
+  isStale?: boolean;
+  staleReason?: string | null;
 }
 
 export interface AuthStatusResponse {

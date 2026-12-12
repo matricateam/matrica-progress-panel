@@ -28,11 +28,12 @@ const DEFAULT_OWNER_LOGIN = 'rp194';
 const HIDDEN_ACCOUNT_LOGIN = DEFAULT_OWNER_LOGIN.toLowerCase();
 const CACHE_TTL_MS = 25_000;
 const LOW_QUOTA_CACHE_TTL_MS = 120_000;
-const TRANSIENT_ERROR_BACKOFF_MS = 20_000;
-const STALE_FALLBACK_MAX_AGE_MS = 4 * 60 * 60 * 1000;
-const MIN_FORCE_REFRESH_INTERVAL_MS = 4_000;
-const OVERALL_SYNC_TIMEOUT_MS = 38_000;
-const IN_FLIGHT_MAX_AGE_MS = 45_000;
+const FULL_SYNC_MAX_AGE_MS = 3 * 60 * 1000;
+const TRANSIENT_ERROR_BACKOFF_MS = 15_000;
+const STALE_FALLBACK_MAX_AGE_MS = 30 * 60 * 1000;
+const MIN_FORCE_REFRESH_INTERVAL_MS = 2_000;
+const OVERALL_SYNC_TIMEOUT_MS = 32_000;
+const IN_FLIGHT_MAX_AGE_MS = 36_000;
 const BLOCKED_BY_CACHE_TTL_MS = 120_000;
 const BLOCKED_BY_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
 const PROJECT_DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
@@ -42,6 +43,8 @@ const MAX_USER_CACHE_ENTRIES = 400;
 
 interface CacheEntry {
   data: ProjectStatusResponse;
+  fingerprint: string;
+  fullFetchedAtMs: number;
   fetchedAtMs: number;
   expiresAt: number;
   isStaleFallback?: boolean;
@@ -50,6 +53,7 @@ interface CacheEntry {
 interface InFlightEntry {
   promise: Promise<ProjectStatusResponse>;
   startedAtMs: number;
+  forceRefresh: boolean;
 }
 
 interface BlockedByCacheEntry {
@@ -586,7 +590,9 @@ function computeUnansweredMentions(
 }
 
 interface RateLimitTracker {
+  limit: number | null;
   remaining: number | null;
+  used: number | null;
   resetAt: string | null;
 }
 
@@ -595,6 +601,19 @@ function parseResetAtHeader(headerVal: string | null): string | null {
   const epochSeconds = Number(headerVal);
   if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return null;
   return new Date(epochSeconds * 1000).toISOString();
+}
+
+function parseRetryAfterIso(headerVal: string | null): string | null {
+  if (!headerVal) return null;
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return new Date(Date.now() + seconds * 1000).toISOString();
+  }
+  const parsedDate = Date.parse(headerVal);
+  if (Number.isFinite(parsedDate) && parsedDate > Date.now()) {
+    return new Date(parsedDate).toISOString();
+  }
+  return null;
 }
 
 function buildRateLimitMessage(resetAt: string | null): string {
@@ -662,14 +681,27 @@ async function githubGraphQL<T>(
     externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 
+  const limitHeader = response.headers.get('x-ratelimit-limit');
   const remainingHeader = response.headers.get('x-ratelimit-remaining');
-  const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset'));
+  const usedHeader = response.headers.get('x-ratelimit-used');
+  const retryAfterIso = parseRetryAfterIso(response.headers.get('retry-after'));
+  const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset')) || retryAfterIso;
   if (tracker) {
+    if (limitHeader !== null) {
+      const parsedLimit = Number(limitHeader);
+      if (Number.isFinite(parsedLimit)) tracker.limit = parsedLimit;
+    }
     if (remainingHeader !== null) {
       const parsedRemaining = Number(remainingHeader);
       if (Number.isFinite(parsedRemaining)) {
         tracker.remaining =
           tracker.remaining === null ? parsedRemaining : Math.min(tracker.remaining, parsedRemaining);
+      }
+    }
+    if (usedHeader !== null) {
+      const parsedUsed = Number(usedHeader);
+      if (Number.isFinite(parsedUsed)) {
+        tracker.used = tracker.used === null ? parsedUsed : Math.max(tracker.used, parsedUsed);
       }
     }
     if (resetAt) tracker.resetAt = resetAt;
@@ -683,12 +715,22 @@ async function githubGraphQL<T>(
     );
   }
 
-  if (response.status === 429 || (response.status === 403 && remainingHeader === '0')) {
+  const isSecondaryRateLimit =
+    response.status === 403 &&
+    (Boolean(retryAfterIso) || /rate\s*limit|abuse/i.test(rawText));
+
+  if (
+    response.status === 429 ||
+    (response.status === 403 && remainingHeader === '0') ||
+    isSecondaryRateLimit
+  ) {
+    const effectiveResetAt =
+      retryAfterIso || resetAt || new Date(Date.now() + 60_000).toISOString();
     throw new GitHubProjectError(
       'RATE_LIMITED',
-      buildRateLimitMessage(resetAt),
+      buildRateLimitMessage(effectiveResetAt),
       429,
-      resetAt || undefined,
+      effectiveResetAt,
     );
   }
 
@@ -914,6 +956,33 @@ fragment PrStubFields on PullRequest {
 }
 `;
 
+const TIMELINE_PR_STUB_FRAGMENT = `
+fragment TimelinePrStubFields on PullRequest {
+  id
+  number
+  title
+  url
+  state
+  isDraft
+  createdAt
+  updatedAt
+  author {
+    __typename
+    login
+    avatarUrl
+    ... on User {
+      name
+    }
+  }
+  repository {
+    id
+    name
+    nameWithOwner
+    url
+  }
+}
+`;
+
 const PR_FRAGMENT = `
 fragment PrFields on PullRequest {
   id
@@ -1064,8 +1133,57 @@ query FetchPullRequestsByIds($ids: [ID!]!) {
 }
 `;
 
+const PROJECT_FINGERPRINT_QUERY = `
+query ProjectFingerprint($projectId: ID!, $cursor: String, $includeRepos: Boolean!) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      id
+      repositories(first: 30) @include(if: $includeRepos) {
+        nodes {
+          id
+          pullRequests(first: 20, states: OPEN) {
+            nodes {
+              id
+              updatedAt
+            }
+          }
+        }
+      }
+      items(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          updatedAt
+          content {
+            __typename
+            ... on Issue {
+              id
+              state
+              updatedAt
+            }
+            ... on PullRequest {
+              id
+              state
+              updatedAt
+            }
+            ... on DraftIssue {
+              id
+              updatedAt
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
 const PROJECT_DETAILS_QUERY = `
 ${PR_STUB_FRAGMENT}
+${TIMELINE_PR_STUB_FRAGMENT}
 query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) {
   node(id: $projectId) {
     ... on ProjectV2 {
@@ -1185,7 +1303,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                     subject {
                       __typename
                       ... on PullRequest {
-                        ...PrStubFields
+                        ...TimelinePrStubFields
                       }
                     }
                   }
@@ -1202,7 +1320,7 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
                     source {
                       __typename
                       ... on PullRequest {
-                        ...PrStubFields
+                        ...TimelinePrStubFields
                       }
                     }
                   }
@@ -2376,6 +2494,7 @@ async function fetchNativeBlockedBy(
   cacheKey: string,
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
+  forceRefresh = false,
 ): Promise<Map<string, RawBlockedByIssueNode[]>> {
   const result = new Map<string, RawBlockedByIssueNode[]>();
   const uniqueIds = Array.from(new Set(issueIds)).filter(Boolean);
@@ -2383,7 +2502,7 @@ async function fetchNativeBlockedBy(
 
   const now = Date.now();
   const cached = blockedByCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
+  if (cached && cached.expiresAt > now && (!forceRefresh || cached.unsupported)) {
     return cached.map;
   }
 
@@ -2436,6 +2555,7 @@ async function resolveExternalRefs(
   targets: Array<{ owner: string; repoName: string; number: number }>,
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
+  forceRefresh = false,
 ): Promise<Map<string, ResolvedExternalRef>> {
   const resolvedMap = new Map<string, ResolvedExternalRef>();
   const now = Date.now();
@@ -2451,7 +2571,7 @@ async function resolveExternalRefs(
     seenKeys.add(key);
 
     const cached = externalRefCache.get(key);
-    if (cached && cached.expiresAt > now) {
+    if (!forceRefresh && cached && cached.expiresAt > now) {
       if (cached.ref) resolvedMap.set(key, cached.ref);
       continue;
     }
@@ -2682,14 +2802,108 @@ function collectPrTextPrerequisites(
   return collected;
 }
 
+interface FingerprintPageData {
+  node?: {
+    id?: string;
+    repositories?: {
+      nodes?: Array<{
+        id?: string;
+        pullRequests?: {
+          nodes?: Array<{ id?: string; updatedAt?: string } | null> | null;
+        } | null;
+      } | null> | null;
+    } | null;
+    items?: {
+      pageInfo?: { hasNextPage: boolean; endCursor: string | null } | null;
+      nodes?: Array<{
+        id?: string;
+        updatedAt?: string;
+        content?: {
+          __typename?: string;
+          id?: string;
+          state?: string;
+          updatedAt?: string;
+        } | null;
+      } | null> | null;
+    } | null;
+  } | null;
+}
+
+function buildFingerprintString(
+  itemEntries: string[],
+  prEntries: string[],
+): Promise<string> {
+  itemEntries.sort();
+  prEntries.sort();
+  return sha256Hex(`${itemEntries.join('|')}||${prEntries.join('|')}`);
+}
+
+async function fetchLightweightProjectFingerprint(
+  token: string,
+  cacheKey: string,
+  ownerLoginOverride?: string,
+  signal?: AbortSignal,
+): Promise<{ fingerprint: string; tracker: RateLimitTracker } | null> {
+  const tracker: RateLimitTracker = { limit: null, remaining: null, used: null, resetAt: null };
+  const targetProject = await findTargetProject(
+    token,
+    cacheKey,
+    ownerLoginOverride,
+    tracker,
+    signal,
+  );
+
+  const itemEntries: string[] = [];
+  const prEntries: string[] = [];
+  let cursor: string | null = null;
+  let pages = 0;
+
+  while (pages < 8) {
+    const page: FingerprintPageData = await githubGraphQL<FingerprintPageData>(
+      token,
+      PROJECT_FINGERPRINT_QUERY,
+      { projectId: targetProject.id, cursor, includeRepos: pages === 0 },
+      tracker,
+      signal,
+    );
+    const projectNode = page.node;
+    if (!projectNode) return null;
+
+    if (pages === 0) {
+      for (const repo of projectNode.repositories?.nodes || []) {
+        if (!repo?.id) continue;
+        for (const pr of repo.pullRequests?.nodes || []) {
+          if (pr?.id) prEntries.push(`${pr.id}:${pr.updatedAt || ''}`);
+        }
+      }
+    }
+
+    for (const item of projectNode.items?.nodes || []) {
+      if (!item?.id || !item.content) continue;
+      itemEntries.push(
+        `${item.id}:${item.updatedAt || ''}:${item.content.id || ''}:${item.content.state || ''}:${item.content.updatedAt || ''}`,
+      );
+    }
+
+    pages += 1;
+    const pageInfo = projectNode.items?.pageInfo;
+    if (!pageInfo?.hasNextPage || !pageInfo.endCursor) break;
+    cursor = pageInfo.endCursor;
+  }
+
+  const fingerprint = await buildFingerprintString(itemEntries, prEntries);
+  return { fingerprint, tracker };
+}
+
 async function fetchGitHubProjectStatusUncached(
   token: string,
   authMode: 'token' | 'oauth',
   cacheKey: string,
   ownerLoginOverride?: string,
   signal?: AbortSignal,
-): Promise<{ result: ProjectStatusResponse; tracker: RateLimitTracker }> {
-  const tracker: RateLimitTracker = { remaining: null, resetAt: null };
+  forceRefresh = false,
+): Promise<{ result: ProjectStatusResponse; tracker: RateLimitTracker; fingerprint: string }> {
+  const tracker: RateLimitTracker = { limit: null, remaining: null, used: null, resetAt: null };
   const targetProject = await findTargetProject(
     token,
     cacheKey,
@@ -2767,10 +2981,12 @@ async function fetchGitHubProjectStatusUncached(
 
   const rawItems: RawProjectItemNode[] = [];
   const repoOpenPrIds: string[] = [];
+  const fpItemEntries: string[] = [];
+  const fpPrEntries: string[] = [];
   let cursor: string | null = null;
   let pagesFetched = 0;
 
-  while (pagesFetched < 5) {
+  while (pagesFetched < 12) {
     const page: ProjectDetailsPage = await githubGraphQL<ProjectDetailsPage>(
       token,
       PROJECT_DETAILS_QUERY,
@@ -2846,13 +3062,29 @@ async function fetchGitHubProjectStatusUncached(
 
   const [fullPrById, nativeBlockedByMap] = await Promise.all([
     fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker, signal),
-    fetchNativeBlockedBy(token, openIssueContentIdsForBlockedBy, cacheKey, tracker, signal),
+    fetchNativeBlockedBy(
+      token,
+      openIssueContentIdsForBlockedBy,
+      cacheKey,
+      tracker,
+      signal,
+      forceRefresh,
+    ),
   ]);
 
   const allRepoOpenPrs: RawPrNode[] = [];
   for (const prId of repoOpenPrIds) {
     const fullPr = fullPrById.get(prId);
-    if (fullPr) allRepoOpenPrs.push(fullPr);
+    if (fullPr) {
+      allRepoOpenPrs.push(fullPr);
+      fpPrEntries.push(`${fullPr.id}:${fullPr.updatedAt || ''}`);
+    }
+  }
+  for (const item of rawItems) {
+    const c = item.content;
+    if (!c) continue;
+    const cState = c.__typename === 'DraftIssue' ? '' : c.state;
+    fpItemEntries.push(`${item.id}:${item.updatedAt || ''}:${c.id || ''}:${cState}:${c.updatedAt || ''}`);
   }
 
   for (const prNode of fullPrById.values()) {
@@ -3815,6 +4047,7 @@ async function fetchGitHubProjectStatusUncached(
     externalLookupTargets,
     tracker,
     signal,
+    forceRefresh,
   );
 
   const sourcePriority = (src: TaskPrerequisite['source']): number => {
@@ -4470,9 +4703,18 @@ async function fetchGitHubProjectStatusUncached(
     repositories,
     items: trackedItems,
     summary,
+    rateLimit: {
+      limit: tracker.limit,
+      remaining: tracker.remaining,
+      used: tracker.used,
+      resetAt: tracker.resetAt,
+    },
+    isStale: false,
+    staleReason: null,
   };
 
-  return { result, tracker };
+  const fingerprint = await buildFingerprintString(fpItemEntries, fpPrEntries);
+  return { result, tracker, fingerprint };
 }
 
 export async function fetchGitHubProjectStatus(
@@ -4500,10 +4742,12 @@ export async function fetchGitHubProjectStatus(
 
   const existingInFlight = inFlightRequests.get(cacheKey);
   if (existingInFlight) {
-    if (now - existingInFlight.startedAtMs < IN_FLIGHT_MAX_AGE_MS) {
+    const inFlightAge = now - existingInFlight.startedAtMs;
+    const allowCoalesce =
+      inFlightAge < IN_FLIGHT_MAX_AGE_MS && (!forceRefresh || existingInFlight.forceRefresh);
+    if (allowCoalesce) {
       return existingInFlight.promise;
     }
-    // Evict any stuck in-flight entry so refreshes can never deadlock
     inFlightRequests.delete(cacheKey);
   }
 
@@ -4513,12 +4757,57 @@ export async function fetchGitHubProjectStatus(
   let requestPromise: Promise<ProjectStatusResponse> | undefined;
   requestPromise = (async () => {
     try {
-      const { result, tracker } = await fetchGitHubProjectStatusUncached(
+      // Fast delta check for background auto-syncs when a recent full snapshot exists
+      if (
+        !forceRefresh &&
+        cached &&
+        !cached.isStaleFallback &&
+        cached.fingerprint &&
+        now - cached.fullFetchedAtMs < FULL_SYNC_MAX_AGE_MS
+      ) {
+        const fpCheck = await fetchLightweightProjectFingerprint(
+          token,
+          cacheKey,
+          ownerLoginOverride,
+          syncController.signal,
+        );
+        if (fpCheck && fpCheck.fingerprint === cached.fingerprint) {
+          const verifiedAt = Date.now();
+          const ttlMs =
+            fpCheck.tracker.remaining !== null && fpCheck.tracker.remaining < 500
+              ? LOW_QUOTA_CACHE_TTL_MS
+              : CACHE_TTL_MS;
+          const refreshedSnapshot: ProjectStatusResponse = {
+            ...cached.data,
+            fetchedAt: new Date(verifiedAt).toISOString(),
+            rateLimit: {
+              limit: fpCheck.tracker.limit,
+              remaining: fpCheck.tracker.remaining,
+              used: fpCheck.tracker.used,
+              resetAt: fpCheck.tracker.resetAt,
+            },
+            isStale: false,
+            staleReason: null,
+          };
+          responseCache.set(cacheKey, {
+            data: refreshedSnapshot,
+            fingerprint: cached.fingerprint,
+            fullFetchedAtMs: cached.fullFetchedAtMs,
+            fetchedAtMs: verifiedAt,
+            expiresAt: verifiedAt + ttlMs,
+            isStaleFallback: false,
+          });
+          return refreshedSnapshot;
+        }
+      }
+
+      const { result, tracker, fingerprint } = await fetchGitHubProjectStatusUncached(
         token,
         authMode,
         cacheKey,
         ownerLoginOverride,
         syncController.signal,
+        forceRefresh,
       );
       const completedAt = Date.now();
       const ttlMs =
@@ -4538,6 +4827,8 @@ export async function fetchGitHubProjectStatus(
       }
       responseCache.set(cacheKey, {
         data: result,
+        fingerprint,
+        fullFetchedAtMs: completedAt,
         fetchedAtMs: completedAt,
         expiresAt: completedAt + ttlMs,
         isStaleFallback: false,
@@ -4545,6 +4836,11 @@ export async function fetchGitHubProjectStatus(
 
       return result;
     } catch (err) {
+      // Never swallow errors on explicit manual refresh; report the real failure to the user
+      if (forceRefresh) {
+        throw err;
+      }
+
       const stale = responseCache.get(cacheKey);
       const isRateLimit = err instanceof GitHubProjectError && err.code === 'RATE_LIMITED';
       const isTransientServer = err instanceof GitHubProjectError && err.status >= 500;
@@ -4554,11 +4850,31 @@ export async function fetchGitHubProjectStatus(
         stale &&
         Date.now() - stale.fetchedAtMs < STALE_FALLBACK_MAX_AGE_MS
       ) {
-        // Keep transient 5xx backoff short (20s) so the next sync recovers quickly; allow manual refresh to bypass
-        stale.expiresAt =
-          Date.now() + (isRateLimit ? LOW_QUOTA_CACHE_TTL_MS : TRANSIENT_ERROR_BACKOFF_MS);
+        const resetAtIso =
+          (err instanceof GitHubProjectError ? err.resetAt : null) ||
+          stale.data.rateLimit?.resetAt ||
+          null;
+        const resetMs = resetAtIso ? Date.parse(resetAtIso) : NaN;
+        const rateBackoffUntil =
+          Number.isFinite(resetMs) && resetMs > Date.now()
+            ? Math.min(resetMs, Date.now() + 5 * 60_000)
+            : Date.now() + LOW_QUOTA_CACHE_TTL_MS;
+
+        const stalePayload: ProjectStatusResponse = {
+          ...stale.data,
+          isStale: true,
+          staleReason: err.message,
+          rateLimit: {
+            limit: stale.data.rateLimit?.limit ?? null,
+            remaining: isRateLimit ? 0 : (stale.data.rateLimit?.remaining ?? null),
+            used: stale.data.rateLimit?.used ?? null,
+            resetAt: resetAtIso,
+          },
+        };
+        stale.data = stalePayload;
+        stale.expiresAt = isRateLimit ? rateBackoffUntil : Date.now() + TRANSIENT_ERROR_BACKOFF_MS;
         stale.isStaleFallback = true;
-        return stale.data;
+        return stalePayload;
       }
       throw err;
     } finally {
@@ -4570,6 +4886,6 @@ export async function fetchGitHubProjectStatus(
     }
   })();
 
-  inFlightRequests.set(cacheKey, { promise: requestPromise, startedAtMs: now });
+  inFlightRequests.set(cacheKey, { promise: requestPromise, startedAtMs: now, forceRefresh });
   return requestPromise;
 }
