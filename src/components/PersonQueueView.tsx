@@ -1,18 +1,24 @@
-import { ArrowUpLeft, ChevronLeft, GitPullRequest, Layers, Users } from 'lucide-react';
+import { ArrowUpLeft, ChevronLeft, GitPullRequest, Layers, Link2, Users } from 'lucide-react';
 import type { PersonInfo, TrackedItem } from '../types';
 import {
   PENDING_KIND_META,
   formatRelativePersianTime,
+  formatRepoRef,
   formatShortDuration,
   getWaitingAgeHours,
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
 import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
+import {
+  ExternalWaitingTrace,
+  filterPrerequisitesNotInExternal,
+} from './ExternalWaitingTrace';
 
 interface PersonQueueViewProps {
   items: TrackedItem[];
   allPendingItems: TrackedItem[];
+  externalDependentItems?: TrackedItem[];
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
   onFocusPerson: (personId: string) => void;
@@ -31,17 +37,79 @@ interface PersonGroup {
 function ItemRow({
   item,
   currentPersonId,
+  highlightPersonId,
   onSelectItem,
   onSelectItemById,
 }: {
   item: TrackedItem;
   currentPersonId?: string;
+  highlightPersonId?: string | null;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
 }) {
-  const meta = PENDING_KIND_META[item.pendingKind];
-  const openPr = item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
-  const ageHours = getWaitingAgeHours(item.waitingSince);
+  const personActions = currentPersonId
+    ? (item.actions ?? []).filter((a) => a.actor?.id === currentPersonId)
+    : [];
+  const primaryAction = personActions[0] ?? null;
+  const effectiveKind = primaryAction?.pendingKind ?? item.pendingKind;
+  const meta = PENDING_KIND_META[effectiveKind];
+
+  const extraShortLabels =
+    personActions.length > 1
+      ? Array.from(
+          new Set(
+            personActions
+              .slice(1)
+              .map((a) => PENDING_KIND_META[a.pendingKind].shortLabel)
+              .filter((lbl) => lbl !== meta.shortLabel),
+          ),
+        )
+      : [];
+
+  const summaryText =
+    personActions.length === 1
+      ? primaryAction!.summary
+      : personActions.length > 1
+        ? Array.from(new Set(personActions.map((a) => a.summary))).join(' · ')
+        : item.waitingSummary;
+
+  const prLinks: Array<{ key: string; label: string; url: string | null; title: string }> = [];
+  const seenPrKey = new Set<string>();
+  if (personActions.length > 0) {
+    for (const act of personActions) {
+      if (act.sourceKind === 'pull_request' && act.sourceNumber != null) {
+        const key = `${act.sourceRepoName.toLowerCase()}#${act.sourceNumber}`;
+        if (!seenPrKey.has(key)) {
+          seenPrKey.add(key);
+          prLinks.push({
+            key,
+            label: formatRepoRef(act.sourceRepoName, item.repoName, act.sourceNumber, 'pull_request'),
+            url: act.sourceUrl ?? null,
+            title: act.sourceTitle || act.summary,
+          });
+        }
+      }
+    }
+  }
+  if (prLinks.length === 0 && item.kind !== 'pull_request') {
+    const openPrs = item.linkedPrs.filter((p) => p.state === 'OPEN');
+    const sourcePrs = openPrs.length > 0 ? openPrs : item.linkedPrs.slice(0, 1);
+    for (const pr of sourcePrs) {
+      const key = `${(pr.repoName || item.repoName).toLowerCase()}#${pr.number}`;
+      if (!seenPrKey.has(key)) {
+        seenPrKey.add(key);
+        prLinks.push({
+          key,
+          label: formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request'),
+          url: pr.url,
+          title: pr.title,
+        });
+      }
+    }
+  }
+
+  const waitingSince = primaryAction?.waitingSince || item.waitingSince;
+  const ageHours = getWaitingAgeHours(waitingSince);
   const isStale =
     item.pendingCategory !== 'backlog' &&
     item.pendingCategory !== 'completed' &&
@@ -68,6 +136,7 @@ function ItemRow({
           <div className="flex items-center gap-2.5 flex-wrap">
             <span className={`text-xs font-semibold whitespace-nowrap ${meta.textClass}`}>
               {meta.shortLabel}
+              {extraShortLabels.length > 0 ? ` + ${extraShortLabels.join('، ')}` : ''}
             </span>
             <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
               /
@@ -92,8 +161,12 @@ function ItemRow({
             >
               {item.repoName}
             </span>
-            <span aria-hidden="true">·</span>
-            <span>{item.waitingSummary}</span>
+            {!(effectiveKind === 'waiting_on_external' && (item.externalWaitingOn ?? []).length > 0) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{summaryText}</span>
+              </>
+            )}
             {item.requestersWaiting.length > 0 && item.pendingKind !== 'backlog' && (
               <>
                 <span aria-hidden="true">·</span>
@@ -110,26 +183,90 @@ function ItemRow({
             )}
           </div>
 
-          <TaskPrerequisitesInline
-            prerequisites={item.prerequisites}
+          <ExternalWaitingTrace
+            entries={item.externalWaitingOn ?? []}
             currentRepoName={item.repoName}
+            highlightPersonId={highlightPersonId}
+            onSelectItemById={onSelectItemById}
+          />
+
+          {(item.blockingItems ?? []).length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+              <span>مورد انتظار برای:</span>
+              {item.blockingItems!.slice(0, 3).map((dep) => {
+                const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
+                return onSelectItemById ? (
+                  <button
+                    key={dep.id}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectItemById(dep.id);
+                    }}
+                    dir="ltr"
+                    className="font-mono text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline underline-offset-2 cursor-pointer"
+                    title={dep.title}
+                  >
+                    {depRef || dep.title}
+                  </button>
+                ) : (
+                  <span key={dep.id} dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
+                    {depRef || dep.title}
+                  </span>
+                );
+              })}
+              {item.blockingItems!.length > 3 && (
+                <span className="font-mono tabular-nums">+{item.blockingItems!.length - 3}</span>
+              )}
+            </div>
+          )}
+
+          <TaskPrerequisitesInline
+            prerequisites={filterPrerequisitesNotInExternal(
+              item.prerequisites,
+              item.externalWaitingOn ?? [],
+              item.repoName,
+            )}
+            currentRepoName={item.repoName}
+            hideWhenEmpty={(item.externalWaitingOn ?? []).length > 0}
             onInspectLinkedItem={onSelectItemById}
           />
         </div>
 
-        <div className="flex items-center gap-4 shrink-0">
-          {openPr && item.kind !== 'pull_request' && isSafeExternalUrl(openPr.url) && (
-            <a
-              href={openPr.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="hidden md:inline-flex items-center gap-1 font-mono text-xs text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors tabular-nums whitespace-nowrap"
-              title={openPr.title}
-            >
-              <GitPullRequest className="w-3.5 h-3.5" />
-              <span dir="ltr">PR #{openPr.number}</span>
-            </a>
+        <div className="flex items-center gap-3 shrink-0">
+          {prLinks.length > 0 && item.kind !== 'pull_request' && (
+            <div className="hidden md:flex items-center gap-2">
+              {prLinks.slice(0, 2).map((pr) =>
+                isSafeExternalUrl(pr.url) ? (
+                  <a
+                    key={pr.key}
+                    href={pr.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="inline-flex items-center gap-1 font-mono text-xs text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors tabular-nums whitespace-nowrap"
+                    title={pr.title}
+                  >
+                    <GitPullRequest className="w-3.5 h-3.5" />
+                    <span dir="ltr">{pr.label}</span>
+                  </a>
+                ) : (
+                  <span
+                    key={pr.key}
+                    className="inline-flex items-center gap-1 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap"
+                    title={pr.title}
+                  >
+                    <GitPullRequest className="w-3.5 h-3.5" />
+                    <span dir="ltr">{pr.label}</span>
+                  </span>
+                ),
+              )}
+              {prLinks.length > 2 && (
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  +{prLinks.length - 2}
+                </span>
+              )}
+            </div>
           )}
 
           <div
@@ -138,9 +275,9 @@ function ItemRow({
                 ? 'text-rose-600 dark:text-rose-400 font-medium'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
-            title={formatRelativePersianTime(item.waitingSince)}
+            title={formatRelativePersianTime(waitingSince)}
           >
-            {formatShortDuration(item.waitingSince)}
+            {formatShortDuration(waitingSince)}
           </div>
 
           {isSafeExternalUrl(item.url) ? (
@@ -166,6 +303,7 @@ function ItemRow({
 export function PersonQueueView({
   items,
   allPendingItems,
+  externalDependentItems = [],
   onSelectItem,
   onSelectItemById,
   onFocusPerson,
@@ -184,7 +322,9 @@ export function PersonQueueView({
   }
 
   const groupMap = new Map<string, PersonGroup>();
+  const externalWaitingItems: TrackedItem[] = [];
   const activeUnassignedItems: TrackedItem[] = [];
+  const activeUnassignedIds = new Set<string>();
   const backlogOrBlockedItems: TrackedItem[] = [];
   const completedItems: TrackedItem[] = [];
 
@@ -202,9 +342,30 @@ export function PersonQueueView({
       continue;
     }
 
-    if (item.waitingOn.length === 0) {
-      activeUnassignedItems.push(item);
+    if (item.pendingKind === 'waiting_on_external' && item.waitingOn.length === 0) {
+      externalWaitingItems.push(item);
       continue;
+    }
+
+    if (item.waitingOn.length === 0) {
+      if (!activeUnassignedIds.has(item.id)) {
+        activeUnassignedIds.add(item.id);
+        activeUnassignedItems.push(item);
+      }
+      continue;
+    }
+
+    if (
+      !selectedPersonId &&
+      item.actions?.some(
+        (a) =>
+          a.actor === null &&
+          (a.pendingKind === 'unassigned_review' || a.pendingKind === 'unassigned_implementation'),
+      ) &&
+      !activeUnassignedIds.has(item.id)
+    ) {
+      activeUnassignedIds.add(item.id);
+      activeUnassignedItems.push(item);
     }
 
     for (const person of item.waitingOn) {
@@ -222,9 +383,20 @@ export function PersonQueueView({
         };
         groupMap.set(person.id, group);
       }
-      if (item.pendingCategory === 'code_review') {
+
+      const personActions = (item.actions ?? []).filter((a) => a.actor?.id === person.id);
+      const personCategory =
+        personActions.length > 0
+          ? personActions.some((a) => a.pendingCategory === 'code_review')
+            ? 'code_review'
+            : personActions.some((a) => a.pendingCategory === 'implementation')
+              ? 'implementation'
+              : personActions[0].pendingCategory
+          : item.pendingCategory;
+
+      if (personCategory === 'code_review') {
         group.reviewItems.push(item);
-      } else if (item.pendingCategory === 'implementation') {
+      } else if (personCategory === 'implementation') {
         group.implementationItems.push(item);
       } else {
         group.otherItems.push(item);
@@ -374,6 +546,67 @@ export function PersonQueueView({
           </section>
         );
       })}
+
+      {selectedPersonId && externalDependentItems.length > 0 && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200/80 dark:border-indigo-900/60">
+                <Link2 className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  لیست ایشوهای دیگر که منتظر اقدام این فرد هستند
+                </h2>
+                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  {externalDependentItems.length} ایشو که پیشرفت آن‌ها به تکمیل پیش‌نیازهای این فرد وابسته است
+                </div>
+              </div>
+            </div>
+          </div>
+          <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+            {externalDependentItems.map((item) => (
+              <ItemRow
+                key={`ext-dep-${item.id}`}
+                item={item}
+                highlightPersonId={selectedPersonId}
+                onSelectItem={onSelectItem}
+                onSelectItemById={onSelectItemById}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!selectedPersonId && externalWaitingItems.length > 0 && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="w-9 h-9 rounded-full shrink-0 inline-flex items-center justify-center bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200/80 dark:border-indigo-900/60">
+                <Link2 className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  منتظر تکمیل پیش‌نیاز در موارد دیگر
+                </h2>
+                <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  {externalWaitingItems.length} مورد بدون اقدام مستقیم که پیشرفت آن‌ها به تکمیل ایشوها یا PRهای دیگر وابسته است
+                </div>
+              </div>
+            </div>
+          </div>
+          <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+            {externalWaitingItems.map((item) => (
+              <ItemRow
+                key={`ext-wait-${item.id}`}
+                item={item}
+                onSelectItem={onSelectItem}
+                onSelectItemById={onSelectItemById}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
 
       {!selectedPersonId && activeUnassignedItems.length > 0 && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">

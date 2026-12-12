@@ -6,6 +6,7 @@ interface TaskPrerequisitesInlineProps {
   prerequisites?: TaskPrerequisite[];
   currentRepoName?: string;
   variant?: 'row' | 'table';
+  hideWhenEmpty?: boolean;
   onInspectLinkedItem?: (itemId: string) => void;
 }
 
@@ -13,6 +14,7 @@ export function TaskPrerequisitesInline({
   prerequisites = [],
   currentRepoName,
   variant = 'row',
+  hideWhenEmpty = false,
   onInspectLinkedItem,
 }: TaskPrerequisitesInlineProps) {
   const openCount = prerequisites.filter((p) => p.status === 'open').length;
@@ -68,6 +70,12 @@ export function TaskPrerequisitesInline({
                   (کد ریویو)
                 </span>
               )}
+              {isOpen && prereq.waitingOn && prereq.waitingOn.length > 0 && (
+                <span className="text-[10px] font-medium text-indigo-700 dark:text-indigo-400 shrink-0 whitespace-nowrap">
+                  (منتظر {prereq.waitingOn.slice(0, 2).map((p) => p.displayName).join('، ')}
+                  {prereq.waitingOn.length > 2 ? ` +${prereq.waitingOn.length - 2}` : ''})
+                </span>
+              )}
             </div>
           );
         })}
@@ -82,6 +90,7 @@ export function TaskPrerequisitesInline({
 
   // Row variant (shown on every task card/row across PersonQueueView, WaitingForView, RepoMatrixView)
   if (prerequisites.length === 0) {
+    if (hideWhenEmpty) return null;
     return (
       <div className="pt-1 flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-500">
         <ListChecks className="w-3.5 h-3.5 shrink-0 opacity-70" />
@@ -160,6 +169,13 @@ export function TaskPrerequisitesInline({
               {prereq.fromCodeReview && !isDone && (
                 <span className="text-[11px] font-medium text-violet-700 dark:text-violet-400 shrink-0 whitespace-nowrap">
                   (از کد ریویو)
+                </span>
+              )}
+
+              {isOpen && prereq.waitingOn && prereq.waitingOn.length > 0 && (
+                <span className="text-[11px] font-medium text-indigo-700 dark:text-indigo-400 shrink-0 whitespace-nowrap">
+                  (منتظر {prereq.waitingOn.slice(0, 2).map((p) => p.displayName).join('، ')}
+                  {prereq.waitingOn.length > 2 ? ` +${prereq.waitingOn.length - 2}` : ''})
                 </span>
               )}
             </span>

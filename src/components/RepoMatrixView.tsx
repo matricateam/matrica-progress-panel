@@ -1,13 +1,18 @@
 import { ArrowUpLeft, CheckCircle2, FolderGit2, GitPullRequest } from 'lucide-react';
-import type { ProjectRepo, TrackedItem } from '../types';
+import type { PersonInfo, ProjectRepo, TrackedItem } from '../types';
 import {
   PENDING_KIND_META,
   formatRelativePersianTime,
+  formatRepoRef,
   formatShortDuration,
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
 import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
+import {
+  ExternalWaitingTrace,
+  filterPrerequisitesNotInExternal,
+} from './ExternalWaitingTrace';
 
 interface RepoMatrixViewProps {
   repositories: ProjectRepo[];
@@ -151,22 +156,65 @@ export function RepoMatrixView({
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
-                          <span>{item.waitingSummary}</span>
-                          {openPr && item.kind !== 'pull_request' && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                                <GitPullRequest className="w-3 h-3" />
-                                <span dir="ltr">PR #{openPr.number}</span>
-                              </span>
-                            </>
-                          )}
-                        </div>
+                        {!(item.pendingKind === 'waiting_on_external' && (item.externalWaitingOn ?? []).length > 0) && (
+                          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                            <span>{item.waitingSummary}</span>
+                            {openPr && item.kind !== 'pull_request' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                  <GitPullRequest className="w-3 h-3" />
+                                  <span dir="ltr">
+                                    {formatRepoRef(openPr.repoName, item.repoName, openPr.number, 'pull_request')}
+                                  </span>
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
+
+                        <ExternalWaitingTrace
+                          entries={item.externalWaitingOn ?? []}
+                          currentRepoName={item.repoName}
+                          onSelectItemById={onSelectItemById}
+                        />
+
+                        {(item.blockingItems ?? []).length > 0 && (
+                          <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+                            <span>مورد انتظار برای:</span>
+                            {item.blockingItems!.slice(0, 3).map((dep) => {
+                              const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
+                              return onSelectItemById ? (
+                                <button
+                                  key={dep.id}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectItemById(dep.id);
+                                  }}
+                                  dir="ltr"
+                                  className="font-mono text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline underline-offset-2 cursor-pointer"
+                                  title={dep.title}
+                                >
+                                  {depRef || dep.title}
+                                </button>
+                              ) : (
+                                <span key={dep.id} dir="ltr" className="font-mono text-slate-700 dark:text-slate-300">
+                                  {depRef || dep.title}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         <TaskPrerequisitesInline
-                          prerequisites={item.prerequisites}
+                          prerequisites={filterPrerequisitesNotInExternal(
+                            item.prerequisites,
+                            item.externalWaitingOn ?? [],
+                            item.repoName,
+                          )}
                           currentRepoName={item.repoName}
+                          hideWhenEmpty={(item.externalWaitingOn ?? []).length > 0}
                           onInspectLinkedItem={onSelectItemById}
                         />
                       </div>
@@ -189,7 +237,41 @@ export function RepoMatrixView({
                                 </span>
                               )}
                             </div>
-                          ) : (
+                          ) : item.pendingKind === 'waiting_on_external' &&
+                            (item.externalWaitingOn ?? []).length > 0 ? (() => {
+                            const uniqueExtPeople: PersonInfo[] = [];
+                            const seen = new Set<string>();
+                            for (const ext of item.externalWaitingOn!) {
+                              if (ext.person && !seen.has(ext.person.id)) {
+                                seen.add(ext.person.id);
+                                uniqueExtPeople.push(ext.person);
+                              }
+                            }
+                            if (uniqueExtPeople.length === 0) {
+                              return (
+                                <span className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                                  منتظر موارد دیگر
+                                </span>
+                              );
+                            }
+                            return (
+                              <div className="flex items-center gap-1.5" title="منتظر اقدام در ایشوها یا PRهای دیگر">
+                                {uniqueExtPeople.slice(0, 2).map((person) => (
+                                  <div key={person.id} className="flex items-center gap-1.5">
+                                    <PersonAvatar person={person} size="xs" />
+                                    <span className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                                      {person.displayName}
+                                    </span>
+                                  </div>
+                                ))}
+                                {uniqueExtPeople.length > 2 && (
+                                  <span className="font-mono text-xs text-indigo-600 dark:text-indigo-400 tabular-nums">
+                                    +{uniqueExtPeople.length - 2}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })() : (
                             <span className="text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">
                               {item.pendingKind === 'backlog'
                                 ? 'بک‌لاگ'

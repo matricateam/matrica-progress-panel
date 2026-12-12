@@ -13,6 +13,7 @@ export type PendingKind =
   | 'mentioned_awaiting_response'
   | 'code_review'
   | 'ready_to_merge'
+  | 'waiting_on_external'
   | 'unassigned_implementation'
   | 'unassigned_review'
   | 'blocked'
@@ -27,6 +28,7 @@ export interface ActiveMention {
   at: string;
   source: 'issue' | 'pull_request';
   prNumber?: number | null;
+  prRepoName?: string | null;
 }
 
 export interface PrReviewSummary {
@@ -42,7 +44,9 @@ export type PrerequisiteSource =
   | 'issue_comment'
   | 'pr_body'
   | 'pr_stack'
-  | 'code_review';
+  | 'code_review'
+  | 'linked_pr_issue'
+  | 'sub_issue';
 
 export type PrerequisiteStatus = 'open' | 'done' | 'unknown';
 
@@ -60,6 +64,51 @@ export interface TaskPrerequisite {
   notedBy?: PersonInfo | null;
   notedAt?: string | null;
   sourcePrNumber?: number | null;
+  waitingOn?: PersonInfo[];
+  pendingKind?: PendingKind | null;
+}
+
+export interface PendingAction {
+  id: string;
+  pendingKind: PendingKind;
+  pendingCategory: PendingCategory;
+  actor: PersonInfo | null;
+  requestedBy: PersonInfo[];
+  summary: string;
+  sourceKind: 'issue' | 'pull_request' | 'mention';
+  sourceNumber: number | null;
+  sourceRepoName: string;
+  sourceTitle?: string | null;
+  sourceUrl?: string | null;
+  waitingSince: string;
+}
+
+export interface ExternalWaitingEntry {
+  id: string;
+  person: PersonInfo | null;
+  pendingKind: PendingKind;
+  pendingCategory: PendingCategory;
+  summary: string;
+  targetKind: 'issue' | 'pull_request';
+  targetItemId: string | null;
+  targetRepoName: string;
+  targetNumber: number | null;
+  targetTitle: string;
+  targetUrl: string | null;
+  prNumber?: number | null;
+  prRepoName?: string | null;
+  prUrl?: string | null;
+  relation: 'prerequisite' | 'linked_pr_issue' | 'sub_issue';
+  waitingSince: string;
+}
+
+export interface DependentItemRef {
+  id: string;
+  kind: 'issue' | 'pull_request' | 'draft';
+  number: number | null;
+  repoName: string;
+  title: string;
+  url: string | null;
 }
 
 export interface LinkedPullRequest {
@@ -117,6 +166,9 @@ export interface TrackedItem {
   waitingSummary: string;
   requesterContext: string | null;
   activeMentions?: ActiveMention[];
+  actions?: PendingAction[];
+  externalWaitingOn?: ExternalWaitingEntry[];
+  blockingItems?: DependentItemRef[];
   createdAt: string;
   updatedAt: string;
   waitingSince: string;

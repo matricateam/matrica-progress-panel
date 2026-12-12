@@ -3,12 +3,17 @@ import type { PersonInfo, TrackedItem } from '../types';
 import {
   PENDING_KIND_META,
   formatRelativePersianTime,
+  formatRepoRef,
   formatShortDuration,
   getWaitingAgeHours,
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
 import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
+import {
+  ExternalWaitingTrace,
+  filterPrerequisitesNotInExternal,
+} from './ExternalWaitingTrace';
 
 interface WaitingForViewProps {
   items: TrackedItem[];
@@ -116,28 +121,61 @@ function WaitingItemRow({
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
                   <GitPullRequest className="w-3 h-3" />
-                  <span dir="ltr">PR #{openPr.number}</span>
+                  <span dir="ltr">
+                    {formatRepoRef(openPr.repoName, item.repoName, openPr.number, 'pull_request')}
+                  </span>
                 </span>
               </>
             )}
           </div>
 
-          <TaskPrerequisitesInline
-            prerequisites={item.prerequisites}
+          <ExternalWaitingTrace
+            entries={item.externalWaitingOn ?? []}
             currentRepoName={item.repoName}
+            onSelectItemById={onSelectItemById}
+          />
+
+          <TaskPrerequisitesInline
+            prerequisites={filterPrerequisitesNotInExternal(
+              item.prerequisites,
+              item.externalWaitingOn ?? [],
+              item.repoName,
+            )}
+            currentRepoName={item.repoName}
+            hideWhenEmpty={(item.externalWaitingOn ?? []).length > 0}
             onInspectLinkedItem={onSelectItemById}
           />
         </div>
 
         <div className="flex items-center gap-4 shrink-0">
-          {item.waitingOn.length > 0 && (
+          {item.waitingOn.length > 0 ? (
             <div className="hidden sm:flex items-center gap-1.5" title="شخصی که باید اقدام کند">
               <PersonAvatar person={item.waitingOn[0]} size="xs" />
               <span className="text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
                 {item.waitingOn[0].displayName}
+                {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
               </span>
             </div>
-          )}
+          ) : (() => {
+            const firstExternalPerson = (item.externalWaitingOn ?? []).find((e) => e.person)?.person;
+            if (!firstExternalPerson) return null;
+            return (
+              <div
+                className="hidden sm:flex items-center gap-1.5"
+                title="شخصی که باید در پیش‌نیازهای مرتبط اقدام کند"
+              >
+                <PersonAvatar person={firstExternalPerson} size="xs" />
+                <div className="leading-tight">
+                  <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                    {firstExternalPerson.displayName}
+                  </div>
+                  <div className="text-[10px] text-slate-400 whitespace-nowrap">
+                    در پیش‌نیاز
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           <div
             className={`inline-flex items-center gap-1 font-mono text-xs tabular-nums whitespace-nowrap ${

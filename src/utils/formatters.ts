@@ -44,6 +44,12 @@ export const PENDING_KIND_META: Record<PendingKind, PendingKindMeta> = {
     textClass: 'text-emerald-700 dark:text-emerald-400',
     description: 'PR تایید شده و منتظر Merge نهایی است.',
   },
+  waiting_on_external: {
+    label: 'منتظر تکمیل پیش‌نیاز',
+    shortLabel: 'منتظر پیش‌نیاز',
+    textClass: 'text-indigo-700 dark:text-indigo-400',
+    description: 'تکمیل این ایشو منتظر انجام پیش‌نیازها و اقدام دیگران در ایشوها یا Pull Requestهای دیگر است.',
+  },
   unassigned_implementation: {
     label: 'بدون مسئول پیاده‌سازی',
     shortLabel: 'بدون مسئول',
@@ -128,6 +134,23 @@ export function getWaitingAgeHours(isoDate: string): number {
   return Math.max(0, (Date.now() - ts) / 3_600_000);
 }
 
+export function formatRepoRef(
+  targetRepoName: string | null | undefined,
+  currentRepoName: string | null | undefined,
+  number: number | null | undefined,
+  kind: 'issue' | 'pull_request' | 'draft' = 'issue',
+): string {
+  const showRepo =
+    Boolean(targetRepoName) &&
+    (!currentRepoName || targetRepoName!.toLowerCase() !== currentRepoName.toLowerCase());
+  const repoPrefix = showRepo ? `${targetRepoName}` : '';
+  if (number == null) return repoPrefix;
+  if (kind === 'pull_request') {
+    return showRepo ? `${repoPrefix}#${number}` : `PR #${number}`;
+  }
+  return `${repoPrefix}#${number}`;
+}
+
 export function formatPrerequisiteSource(
   source: import('../types').PrerequisiteSource,
   sourcePrNumber?: number | null,
@@ -147,6 +170,10 @@ export function formatPrerequisiteSource(
       return 'کامنت ایشو';
     case 'project_field':
       return 'فیلد پروژه';
+    case 'linked_pr_issue':
+      return sourcePrNumber ? `PR مرتبط #${sourcePrNumber}` : 'PR در ایشوی دیگر';
+    case 'sub_issue':
+      return 'ایشوی زیرمجموعه / مرتبط';
   }
 }
 

@@ -253,6 +253,12 @@ const PR_TASK_LINK_KEYWORD_REGEX =
 const NON_LINK_EXCLUSION_REGEX =
   /(?:\b(?:similar\s+to|duplicate\s+of|replaces?|instead\s+of|supersedes?|follow[\s-]?up\s+to|unlike|compared\s+to)\b|مشابه|تکراری|جایگزین|به\s+جای)/i;
 
+const REVERSE_DEPENDENCY_HEADER_REGEX =
+  /^(?:#{1,6}\s*|(?:\*\*|__)\s*)?(?:blocks?|blocking|unblocks?|parent(?:\s+(?:issue|task|epic))?|part\s+of|sub-?task\s+of|needed\s+for|required\s+(?:for|by)|بلاک[\s‌]?کننده|مسدود[\s‌]?کننده|ایشو(?:ی)?\s+والد|تسک\s+والد|والد|بخشی\s+از|زیرتسک(?:\s+ایشو)?|برای\s+تکمیل)\s*(?:\*\*|__)?\s*(?:[:：\-–—]\s*(.*))?$/i;
+
+const REVERSE_DEPENDENCY_INLINE_REGEX =
+  /(?:\b(?:blocks?|blocking(?!\s+on)|unblocks?|part\s+of|sub-?task\s+of|child\s+of|parent(?:\s+(?:issue|task|epic))?\s*[:：]|needed\s+for|required\s+(?:for|by)|contributes?\s+to|tracked\s+(?:in|by))\b|بلاک[\s‌]?کننده(?:\s+ایشو|\s+تسک)?|مسدود[\s‌]?کننده(?:\s+ایشو|\s+تسک)?|بخشی\s+از(?:\s+ایشو|\s+تسک)?|زیرتسک(?:\s+ایشو|\s+تسک)?|زیرمجموعه(?:\s+ایشو|\s+تسک)?|برای\s+تکمیل(?:\s+ایشو|\s+تسک)?|این\s+(?:ایشو|تسک)\s+پیش[\s‌]?نیاز|ایشو(?:ی)?\s+والد\s*[:：]|والد\s*[:：])/i;
+
 const CHECKBOX_LINE_REGEX = /^\s*[-*•+]\s*\[([ xX✓✔])\]\s*(.+)$/;
 const BULLET_LINE_REGEX = /^\s*(?:[-*•+]|\d+[.)])\s+(.+)$/;
 
@@ -624,6 +630,12 @@ export function extractPrerequisitesFromText(params: {
     const prefixCueMatch = DEPENDENCY_INLINE_CUE_REGEX.exec(effectiveLine);
     const suffixCueMatch = DEPENDENCY_SUFFIX_CUE_REGEX.exec(effectiveLine);
 
+    // Avoid misreading reverse-blocking lines ("Blocks #29", "Part of #29", "این ایشو پیش‌نیاز #29 است")
+    // as forward prerequisites of the current issue.
+    if (REVERSE_DEPENDENCY_INLINE_REGEX.test(effectiveLine) && !suffixCueMatch) {
+      continue;
+    }
+
     if (prefixCueMatch || suffixCueMatch) {
       // Narrow to the dependency clause when a prefix cue appears after a non-dependency prefix (e.g. "Fixes #10, depends on #8")
       const refScanSegment =
@@ -660,3 +672,78 @@ export function extractPrerequisitesFromText(params: {
 
   return results;
 }
+
+/**
+ * Extracts parent / target issues that THIS issue blocks, contributes to, or is a sub-task of
+ * (e.g., "Blocks matrica-agent#29", "Part of #29", "برای تکمیل matrica-agent#29").
+ * When Issue B declares this toward Issue A, Issue A is waiting on Issue B.
+ */
+export function extractReverseDependencyTargetsFromIssueText(params: {
+  body?: string | null;
+  comments?: Array<string | null | undefined>;
+}): ParsedGitHubRef[] {
+  const found: ParsedGitHubRef[] = [];
+
+  const scan = (rawText: string | null | undefined) => {
+    const cleaned = stripCodeCommentsAndQuotes(rawText);
+    if (!cleaned) return;
+
+    let inReverseSection = false;
+    let blankRun = 0;
+
+    for (const rawLine of cleaned.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) {
+        blankRun += 1;
+        if (blankRun >= 2) inReverseSection = false;
+        continue;
+      }
+      blankRun = 0;
+
+      if (DEPENDENCY_HEADER_REGEX.test(line)) {
+        inReverseSection = false;
+        continue;
+      }
+
+      const revHeaderMatch = REVERSE_DEPENDENCY_HEADER_REGEX.exec(line);
+      if (revHeaderMatch) {
+        inReverseSection = true;
+        if (revHeaderMatch[1]) {
+          const refs = extractGitHubRefs(revHeaderMatch[1]).filter(
+            (r) => r.kind !== 'pull_request',
+          );
+          found.push(...refs);
+        }
+        continue;
+      }
+
+      if (GENERIC_HEADING_REGEX.test(line) || LINK_SECTION_HEADER_REGEX.test(line)) {
+        inReverseSection = false;
+        continue;
+      }
+
+      if (NON_LINK_EXCLUSION_REGEX.test(line)) continue;
+
+      if (inReverseSection) {
+        const refs = extractGitHubRefs(line).filter((r) => r.kind !== 'pull_request');
+        found.push(...refs);
+        continue;
+      }
+
+      const revInlineMatch = REVERSE_DEPENDENCY_INLINE_REGEX.exec(line);
+      if (revInlineMatch) {
+        const slice = line.slice(revInlineMatch.index);
+        const refs = extractGitHubRefs(slice).filter((r) => r.kind !== 'pull_request');
+        found.push(...refs);
+      }
+    }
+  };
+
+  scan(params.body);
+  for (const comment of params.comments || []) {
+    scan(comment);
+  }
+
+  return dedupeRefs(found);
+}
+

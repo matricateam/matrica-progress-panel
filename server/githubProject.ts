@@ -1,6 +1,9 @@
 import type {
   ActiveMention,
+  DependentItemRef,
+  ExternalWaitingEntry,
   LinkedPullRequest,
+  PendingAction,
   PendingCategory,
   PendingKind,
   PersonInfo,
@@ -14,6 +17,7 @@ import {
   extractLinkedIssuesFromPrText,
   extractLinkedPrsFromIssueText,
   extractPrerequisitesFromText,
+  extractReverseDependencyTargetsFromIssueText,
   type ExtractedRawPrerequisite,
   type ParsedGitHubRef,
 } from './dependencyParser.ts';
@@ -23,9 +27,14 @@ const TARGET_PROJECT_TITLE = 'Riton Hackathon ID 2026';
 const DEFAULT_OWNER_LOGIN = 'rp194';
 const HIDDEN_ACCOUNT_LOGIN = DEFAULT_OWNER_LOGIN.toLowerCase();
 const CACHE_TTL_MS = 25_000;
-const LOW_QUOTA_CACHE_TTL_MS = 180_000;
+const LOW_QUOTA_CACHE_TTL_MS = 120_000;
+const TRANSIENT_ERROR_BACKOFF_MS = 20_000;
 const STALE_FALLBACK_MAX_AGE_MS = 4 * 60 * 60 * 1000;
-const MIN_FORCE_REFRESH_INTERVAL_MS = 10_000;
+const MIN_FORCE_REFRESH_INTERVAL_MS = 4_000;
+const OVERALL_SYNC_TIMEOUT_MS = 38_000;
+const IN_FLIGHT_MAX_AGE_MS = 45_000;
+const BLOCKED_BY_CACHE_TTL_MS = 120_000;
+const BLOCKED_BY_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
 const PROJECT_DISCOVERY_TTL_MS = 6 * 60 * 60 * 1000;
 const USER_RESOLUTION_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 50;
@@ -35,6 +44,18 @@ interface CacheEntry {
   data: ProjectStatusResponse;
   fetchedAtMs: number;
   expiresAt: number;
+  isStaleFallback?: boolean;
+}
+
+interface InFlightEntry {
+  promise: Promise<ProjectStatusResponse>;
+  startedAtMs: number;
+}
+
+interface BlockedByCacheEntry {
+  map: Map<string, RawBlockedByIssueNode[]>;
+  expiresAt: number;
+  unsupported?: boolean;
 }
 
 interface ProjectCacheEntry {
@@ -69,15 +90,17 @@ const MAX_EXTERNAL_REF_CACHE_ENTRIES = 300;
 const globalCache = globalThis as typeof globalThis & {
   __githubProjectCache?: Map<string, CacheEntry>;
   __githubProjectDiscoveryCache?: Map<string, ProjectCacheEntry>;
-  __githubProjectInFlight?: Map<string, Promise<ProjectStatusResponse>>;
+  __githubProjectInFlightV2?: Map<string, InFlightEntry>;
   __githubUserResolutionCache?: Map<string, ResolvedUserCacheEntry>;
   __githubExternalRefCache?: Map<string, ResolvedExternalRefCacheEntry>;
+  __githubBlockedByCache?: Map<string, BlockedByCacheEntry>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
 const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
-const inFlightRequests = (globalCache.__githubProjectInFlight ??= new Map());
+const inFlightRequests = (globalCache.__githubProjectInFlightV2 ??= new Map());
 const userResolutionCache = (globalCache.__githubUserResolutionCache ??= new Map());
 const externalRefCache = (globalCache.__githubExternalRefCache ??= new Map());
+const blockedByCache = (globalCache.__githubBlockedByCache ??= new Map());
 
 export class GitHubProjectError extends Error {
   code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'PROJECT_NOT_FOUND' | 'RATE_LIMITED' | 'API_ERROR';
@@ -407,6 +430,7 @@ interface RawMentionActivity {
   body: string | null | undefined;
   source: 'issue' | 'pull_request';
   prNumber?: number | null;
+  prRepoName?: string | null;
   skipMentions?: boolean;
 }
 
@@ -435,6 +459,7 @@ function collectRawActivitiesForItem(
 
   for (const pr of openPrNodes) {
     const prAuthor = sanitizePerson(pr.author);
+    const prRepoName = pr.repository?.name || null;
     if (prAuthor) {
       const lastCommitNode = pr.commits?.nodes?.[0]?.commit;
       const latestCommitAt = lastCommitNode?.pushedDate || lastCommitNode?.committedDate;
@@ -459,6 +484,7 @@ function collectRawActivitiesForItem(
         body: c.body,
         source: 'pull_request',
         prNumber: pr.number,
+        prRepoName,
       });
     }
 
@@ -473,6 +499,7 @@ function collectRawActivitiesForItem(
         body: r.body,
         source: 'pull_request',
         prNumber: pr.number,
+        prRepoName,
       });
     }
 
@@ -488,6 +515,7 @@ function collectRawActivitiesForItem(
           body: tc.body,
           source: 'pull_request',
           prNumber: pr.number,
+          prRepoName,
           skipMentions: resolved,
         });
       }
@@ -546,6 +574,7 @@ function computeUnansweredMentions(
           at: act.createdAt,
           source: act.source,
           prNumber: act.prNumber ?? null,
+          prRepoName: act.prRepoName ?? null,
         });
       }
     }
@@ -584,10 +613,23 @@ async function githubGraphQL<T>(
   query: string,
   variables: Record<string, unknown>,
   tracker?: RateLimitTracker,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw new GitHubProjectError(
+      'API_ERROR',
+      'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
+      504,
+    );
+  }
+
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 25_000);
+  const timeoutId = setTimeout(() => controller.abort(), 18_000);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
   let response: Response;
+  let rawText: string;
   try {
     response = await fetch(GITHUB_GRAPHQL_URL, {
       method: 'POST',
@@ -600,6 +642,8 @@ async function githubGraphQL<T>(
       body: JSON.stringify({ query, variables }),
       signal: controller.signal,
     });
+    // Also read body under the same timeout guard so stalled streams cannot hang indefinitely
+    rawText = await response.text();
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new GitHubProjectError(
@@ -615,6 +659,7 @@ async function githubGraphQL<T>(
     );
   } finally {
     clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 
   const remainingHeader = response.headers.get('x-ratelimit-remaining');
@@ -655,7 +700,6 @@ async function githubGraphQL<T>(
     );
   }
 
-  const rawText = await response.text();
   let payload: {
     data?: T;
     errors?: Array<{ message: string; type?: string }>;
@@ -787,6 +831,7 @@ async function findTargetProject(
   cacheKey: string,
   ownerLoginOverride?: string,
   tracker?: RateLimitTracker,
+  signal?: AbortSignal,
 ): Promise<RawProjectSummary> {
   const now = Date.now();
   const cachedProject = projectDiscoveryCache.get(cacheKey);
@@ -803,6 +848,7 @@ async function findTargetProject(
     DISCOVER_PROJECTS_QUERY,
     { ownerLogin, searchQuery: TARGET_PROJECT_TITLE },
     tracker,
+    signal,
   );
   const match = pickMatchingProject(filteredData);
   if (match) {
@@ -818,6 +864,7 @@ async function findTargetProject(
     DISCOVER_PROJECTS_QUERY,
     { ownerLogin, searchQuery: null },
     tracker,
+    signal,
   );
   const fallbackMatch = pickMatchingProject(unfilteredData);
   if (fallbackMatch) {
@@ -1369,26 +1416,54 @@ function isBacklogStatus(status: string | null): boolean {
   return s === 'backlog' || s === 'بک‌لاگ' || s === 'بک لاگ' || s === 'todo' || s === 'to do';
 }
 
+function isInReviewStatus(status: string | null): boolean {
+  if (!status) return false;
+  const s = status.toLowerCase().trim();
+  return (
+    s === 'in review' ||
+    s === 'review' ||
+    s === 'code review' ||
+    s === 'در حال بررسی' ||
+    s === 'بررسی کد' ||
+    s === 'ریویو'
+  );
+}
+
+function formatPrRefForItem(
+  pr: { number: number; repoName?: string | null },
+  itemRepoName?: string | null,
+): string {
+  const showRepo =
+    Boolean(pr.repoName) &&
+    Boolean(itemRepoName) &&
+    pr.repoName!.toLowerCase() !== itemRepoName!.toLowerCase();
+  return showRepo ? `${pr.repoName}#${pr.number}` : `PR #${pr.number}`;
+}
+
 function formatMentionSourceLabel(
   mentions: ActiveMention[],
   issueNumber?: number | null,
+  itemRepoName?: string | null,
 ): string {
-  const prNumbers = Array.from(
+  const prLabels = Array.from(
     new Set(
       mentions
         .filter((m) => m.source === 'pull_request' && typeof m.prNumber === 'number')
-        .map((m) => m.prNumber as number),
+        .map((m) =>
+          formatPrRefForItem(
+            { number: m.prNumber as number, repoName: m.prRepoName },
+            itemRepoName,
+          ),
+        ),
     ),
   );
   const hasIssueMention = mentions.some((m) => m.source === 'issue');
 
-  if (prNumbers.length > 0 && hasIssueMention) {
-    const prText = prNumbers.map((n) => `#${n}`).join('، ');
-    return `در کامنت ایشو و PR ${prText}`;
+  if (prLabels.length > 0 && hasIssueMention) {
+    return `در کامنت ایشو و ${prLabels.join('، ')}`;
   }
-  if (prNumbers.length > 0) {
-    const prText = prNumbers.map((n) => `#${n}`).join('، ');
-    return `در کامنت PR ${prText}`;
+  if (prLabels.length > 0) {
+    return `در کامنت ${prLabels.join('، ')}`;
   }
   if (hasIssueMention) {
     return issueNumber ? `در کامنت ایشو #${issueNumber}` : 'در کامنت ایشو';
@@ -1396,8 +1471,423 @@ function formatMentionSourceLabel(
   return 'در کامنت';
 }
 
+function pendingKindPriority(kind: PendingKind): number {
+  switch (kind) {
+    case 'code_review':
+      return 1;
+    case 'changes_requested':
+      return 2;
+    case 'ready_to_merge':
+      return 3;
+    case 'mentioned_awaiting_response':
+      return 4;
+    case 'commented_awaiting_author':
+      return 5;
+    case 'unassigned_review':
+      return 6;
+    case 'waiting_on_external':
+      return 7;
+    case 'implementation':
+      return 8;
+    case 'unassigned_implementation':
+      return 9;
+    case 'blocked':
+      return 10;
+    case 'backlog':
+      return 11;
+    case 'completed':
+      return 12;
+  }
+}
+
+interface SinglePrClassification {
+  pendingKind: PendingKind;
+  pendingCategory: PendingCategory;
+  actions: PendingAction[];
+  requesters: Array<PersonInfo | null | undefined>;
+  requestedBy: PersonInfo[];
+  summary: string;
+  requesterContext: string;
+  waitingSince: string;
+}
+
+function classifySingleReadyPr(params: {
+  pr: LinkedPullRequest;
+  itemRepoName: string;
+  assignees: PersonInfo[];
+  issueAuthor: PersonInfo | null;
+  prMentions: ActiveMention[];
+  fallbackUpdatedAt: string;
+}): SinglePrClassification {
+  const { pr, itemRepoName, assignees, issueAuthor, prMentions, fallbackUpdatedAt } = params;
+  const prLabel = formatPrRefForItem(pr, itemRepoName);
+  const prRepoName = pr.repoName || itemRepoName;
+  const authorSuffix = pr.author ? ` از ${pr.author.displayName}` : '';
+  const prOwners = dedupePeople(pr.author ? [pr.author] : assignees);
+
+  const getUnansweredCommenters = (): { commenters: PersonInfo[]; latestAt: string } => {
+    const authorId = pr.author?.id;
+    const authorCommentMs = pr.reviews
+      .filter((r) => r.reviewer?.id === authorId)
+      .reduce((max, r) => Math.max(max, new Date(r.submittedAt).getTime()), 0);
+    const commitMs = pr.latestCommitAt ? new Date(pr.latestCommitAt).getTime() : 0;
+    const authorLatestMs = Math.max(authorCommentMs, commitMs);
+
+    const activeCommentReviews = pr.reviews.filter((r) => {
+      if (!r.reviewer || r.reviewer.id === authorId) return false;
+      if (r.state !== 'COMMENTED') return false;
+      const revMs = new Date(r.submittedAt).getTime();
+      return revMs >= authorLatestMs;
+    });
+
+    return {
+      commenters: dedupePeople(activeCommentReviews.map((r) => r.reviewer)),
+      latestAt: activeCommentReviews[0]?.submittedAt || pr.updatedAt,
+    };
+  };
+
+  const makeMentionActions = (
+    mentions: ActiveMention[],
+    category: PendingCategory,
+  ): PendingAction[] =>
+    mentions.map((m, idx) => {
+      const byPart = m.mentionedBy ? ` توسط ${m.mentionedBy.displayName}` : '';
+      return {
+        id: `mention:${pr.id}:${m.mentioned.id}:${idx}`,
+        pendingKind: 'mentioned_awaiting_response',
+        pendingCategory: category,
+        actor: m.mentioned,
+        requestedBy: m.mentionedBy ? [m.mentionedBy] : [],
+        summary: `منشن${byPart} در کامنت ${prLabel} · منتظر پاسخ ${m.mentioned.displayName}`,
+        sourceKind: 'pull_request',
+        sourceNumber: pr.number,
+        sourceRepoName: prRepoName,
+        sourceTitle: pr.title,
+        sourceUrl: pr.url,
+        waitingSince: m.at || pr.updatedAt || fallbackUpdatedAt,
+      };
+    });
+
+  // 1. Requested reviewers who haven't commented after latest commit yet
+  const { commenters: unansweredCommenters, latestAt: latestCommentAt } = getUnansweredCommenters();
+  const commentedIds = new Set(unansweredCommenters.map((c) => c.id));
+  const stillPendingReviewers = pr.requestedReviewers.filter((r) => !commentedIds.has(r.id));
+
+  if (stillPendingReviewers.length > 0) {
+    const reviewerIds = new Set(stillPendingReviewers.map((r) => r.id));
+    const extraMentions = prMentions.filter((m) => !reviewerIds.has(m.mentioned.id));
+    const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+    const reviewerNames = stillPendingReviewers.map((r) => r.displayName).join('، ');
+    const extraNames = extraMentioned.map((p) => p.displayName).join('، ');
+    const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraNames}` : '';
+    const mentionContextSuffix =
+      extraMentioned.length > 0 ? ` و منتظر پاسخ ${extraNames} به منشن` : '';
+
+    const actions: PendingAction[] = [
+      ...stillPendingReviewers.map((reviewer) => ({
+        id: `review:${pr.id}:${reviewer.id}`,
+        pendingKind: 'code_review' as const,
+        pendingCategory: 'code_review' as const,
+        actor: reviewer,
+        requestedBy: [],
+        summary: `منتظر Code Review روی ${prLabel}${authorSuffix}`,
+        sourceKind: 'pull_request' as const,
+        sourceNumber: pr.number,
+        sourceRepoName: prRepoName,
+        sourceTitle: pr.title,
+        sourceUrl: pr.url,
+        waitingSince: pr.updatedAt || fallbackUpdatedAt,
+      })),
+      ...makeMentionActions(extraMentions, 'code_review'),
+    ];
+
+    return {
+      pendingKind: 'code_review',
+      pendingCategory: 'code_review',
+      actions,
+      requesters: [pr.author, ...assignees, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
+      requestedBy: [],
+      summary: `منتظر Code Review روی ${prLabel}${authorSuffix}${mentionSuffix}`,
+      requesterContext: `${prLabel} منتظر Code Review از ${reviewerNames} است${mentionContextSuffix}`,
+      waitingSince: pr.updatedAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 2. Changes Requested -> PR author must fix
+  const hasChangesRequested =
+    pr.reviewDecision === 'CHANGES_REQUESTED' ||
+    pr.reviews.some(
+      (rev) => rev.state === 'CHANGES_REQUESTED' && rev.reviewer?.id !== pr.author?.id,
+    );
+  if (hasChangesRequested) {
+    const requesters = dedupePeople(
+      pr.reviews
+        .filter((rev) => rev.state === 'CHANGES_REQUESTED' && rev.reviewer?.id !== pr.author?.id)
+        .map((rev) => rev.reviewer),
+    );
+    const ownerIds = new Set(prOwners.map((a) => a.id));
+    const extraMentions = prMentions.filter((m) => !ownerIds.has(m.mentioned.id));
+
+    if (
+      extraMentions.length > 0 &&
+      extraMentions.some((m) => m.mentionedBy && ownerIds.has(m.mentionedBy.id))
+    ) {
+      const mentionedNames = dedupePeople(extraMentions.map((m) => m.mentioned))
+        .map((p) => p.displayName)
+        .join('، ');
+      const mentioners = dedupePeople(extraMentions.map((m) => m.mentionedBy));
+      const byPart =
+        mentioners.length > 0 ? ` توسط ${mentioners.map((p) => p.displayName).join('، ')}` : '';
+      return {
+        pendingKind: 'mentioned_awaiting_response',
+        pendingCategory: 'code_review',
+        actions: makeMentionActions(extraMentions, 'code_review'),
+        requesters: [...mentioners, ...prOwners, ...requesters, issueAuthor],
+        requestedBy: mentioners,
+        summary: `منشن${byPart} در کامنت ${prLabel} · منتظر پاسخ ${mentionedNames}`,
+        requesterContext: `پس از منشن در کامنت ${prLabel}، منتظر پاسخ ${mentionedNames}`,
+        waitingSince: extraMentions[0]?.at || pr.updatedAt || fallbackUpdatedAt,
+      };
+    }
+
+    const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+    const authorNames = prOwners.map((a) => a.displayName).join('، ');
+    const extraNames = extraMentioned.map((p) => p.displayName).join('، ');
+    const reqByText =
+      requesters.length > 0 ? ` (درخواست ${requesters.map((r) => r.displayName).join('، ')})` : '';
+    const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraNames}` : '';
+
+    const actions: PendingAction[] = [
+      ...prOwners.map((owner) => ({
+        id: `changes:${pr.id}:${owner.id}`,
+        pendingKind: 'changes_requested' as const,
+        pendingCategory: 'implementation' as const,
+        actor: owner,
+        requestedBy: requesters,
+        summary: `نیاز به اصلاح کد روی ${prLabel}${reqByText}`,
+        sourceKind: 'pull_request' as const,
+        sourceNumber: pr.number,
+        sourceRepoName: prRepoName,
+        sourceTitle: pr.title,
+        sourceUrl: pr.url,
+        waitingSince: pr.updatedAt || fallbackUpdatedAt,
+      })),
+      ...makeMentionActions(extraMentions, 'code_review'),
+    ];
+
+    return {
+      pendingKind: 'changes_requested',
+      pendingCategory: 'implementation',
+      actions,
+      requesters: [...requesters, ...assignees, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
+      requestedBy: requesters,
+      summary: `نیاز به اصلاح کد روی ${prLabel}${reqByText}${mentionSuffix}`,
+      requesterContext: `پس از درخواست اصلاح، منتظر اقدام بعدی ${authorNames} روی ${prLabel}${
+        extraMentioned.length > 0 ? ` و پاسخ ${extraNames} به منشن` : ''
+      }`,
+      waitingSince: pr.updatedAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 3. Approved -> PR author must Merge
+  const isApproved =
+    pr.reviewDecision === 'APPROVED' ||
+    (pr.reviews.some((rev) => rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id) &&
+      !pr.reviews.some((rev) => rev.state === 'CHANGES_REQUESTED'));
+  if (isApproved) {
+    const approvers = dedupePeople(
+      pr.reviews
+        .filter((rev) => rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id)
+        .map((rev) => rev.reviewer),
+    );
+    const ownerIds = new Set(prOwners.map((m) => m.id));
+    const extraMentions = prMentions.filter((m) => !ownerIds.has(m.mentioned.id));
+    const latestApprovalMs = pr.reviews.reduce((max, rev) => {
+      if (rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id) {
+        const ms = new Date(rev.submittedAt).getTime();
+        if (Number.isFinite(ms) && ms > max) return ms;
+      }
+      return max;
+    }, 0);
+    const postApprovalMentions = extraMentions.filter(
+      (m) => new Date(m.at).getTime() >= latestApprovalMs,
+    );
+    if (postApprovalMentions.length > 0) {
+      const mentionedNames = dedupePeople(postApprovalMentions.map((m) => m.mentioned))
+        .map((p) => p.displayName)
+        .join('، ');
+      const mentioners = dedupePeople(postApprovalMentions.map((m) => m.mentionedBy));
+      const byPart =
+        mentioners.length > 0 ? ` توسط ${mentioners.map((p) => p.displayName).join('، ')}` : '';
+      return {
+        pendingKind: 'mentioned_awaiting_response',
+        pendingCategory: 'code_review',
+        actions: makeMentionActions(postApprovalMentions, 'code_review'),
+        requesters: [...mentioners, ...prOwners, ...approvers, issueAuthor],
+        requestedBy: mentioners,
+        summary: `منشن${byPart} در کامنت ${prLabel} · منتظر پاسخ ${mentionedNames}`,
+        requesterContext: `پس از منشن در کامنت ${prLabel}، منتظر پاسخ ${mentionedNames}`,
+        waitingSince: postApprovalMentions[0]?.at || pr.updatedAt || fallbackUpdatedAt,
+      };
+    }
+
+    const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
+    const mergerNames = prOwners.map((m) => m.displayName).join('، ');
+    const extraNames = extraMentioned.map((p) => p.displayName).join('، ');
+    const approvedText =
+      approvers.length > 0 ? `تایید شده توسط ${approvers.map((a) => a.displayName).join('، ')} · ` : '';
+    const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraNames}` : '';
+
+    const actions: PendingAction[] = [
+      ...prOwners.map((owner) => ({
+        id: `merge:${pr.id}:${owner.id}`,
+        pendingKind: 'ready_to_merge' as const,
+        pendingCategory: 'code_review' as const,
+        actor: owner,
+        requestedBy: approvers,
+        summary: `${approvedText}منتظر Merge توسط ${owner.displayName} برای ${prLabel}`,
+        sourceKind: 'pull_request' as const,
+        sourceNumber: pr.number,
+        sourceRepoName: prRepoName,
+        sourceTitle: pr.title,
+        sourceUrl: pr.url,
+        waitingSince: pr.updatedAt || fallbackUpdatedAt,
+      })),
+      ...makeMentionActions(extraMentions, 'code_review'),
+    ];
+
+    return {
+      pendingKind: 'ready_to_merge',
+      pendingCategory: 'code_review',
+      actions,
+      requesters: [...approvers, ...assignees, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
+      requestedBy: approvers,
+      summary: `${approvedText}منتظر Merge توسط ${mergerNames} برای ${prLabel}${mentionSuffix}`,
+      requesterContext: `پس از Approve، منتظر اقدام بعدی (Merge) از ${mergerNames} روی ${prLabel}${
+        extraMentioned.length > 0 ? ` و پاسخ ${extraNames} به منشن` : ''
+      }`,
+      waitingSince: pr.updatedAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 4. Unanswered @mention on THIS PR
+  if (prMentions.length > 0) {
+    const mentionedNames = dedupePeople(prMentions.map((m) => m.mentioned))
+      .map((p) => p.displayName)
+      .join('، ');
+    const mentioners = dedupePeople(prMentions.map((m) => m.mentionedBy));
+    const byPart =
+      mentioners.length > 0 ? ` توسط ${mentioners.map((p) => p.displayName).join('، ')}` : '';
+    return {
+      pendingKind: 'mentioned_awaiting_response',
+      pendingCategory: 'code_review',
+      actions: makeMentionActions(prMentions, 'code_review'),
+      requesters: [...mentioners, pr.author, ...assignees, issueAuthor],
+      requestedBy: mentioners,
+      summary: `منشن${byPart} در کامنت ${prLabel} · منتظر پاسخ ${mentionedNames}`,
+      requesterContext: `پس از منشن در کامنت ${prLabel}، منتظر پاسخ ${mentionedNames}`,
+      waitingSince: prMentions[0]?.at || pr.updatedAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 5. Reviewer left a COMMENTED review / comment after latest commit -> PR author must act
+  if (unansweredCommenters.length > 0) {
+    const authorNames = prOwners.map((a) => a.displayName).join('، ');
+    const commenterNames = unansweredCommenters.map((c) => c.displayName).join('، ');
+    const actions: PendingAction[] = prOwners.map((owner) => ({
+      id: `comment:${pr.id}:${owner.id}`,
+      pendingKind: 'commented_awaiting_author',
+      pendingCategory: 'implementation',
+      actor: owner,
+      requestedBy: unansweredCommenters,
+      summary: `کامنت از ${commenterNames} روی ${prLabel} · منتظر اقدام بعدی ${owner.displayName}`,
+      sourceKind: 'pull_request',
+      sourceNumber: pr.number,
+      sourceRepoName: prRepoName,
+      sourceTitle: pr.title,
+      sourceUrl: pr.url,
+      waitingSince: latestCommentAt || fallbackUpdatedAt,
+    }));
+
+    return {
+      pendingKind: 'commented_awaiting_author',
+      pendingCategory: 'implementation',
+      actions,
+      requesters: [...unansweredCommenters, ...assignees, issueAuthor],
+      requestedBy: unansweredCommenters,
+      summary: `کامنت از ${commenterNames} روی ${prLabel} · منتظر اقدام بعدی ${authorNames}`,
+      requesterContext: `پس از ثبت کامنت، منتظر اقدام بعدی ${authorNames} روی ${prLabel}`,
+      waitingSince: latestCommentAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 6. Previous reviewer commented and PR author already responded/pushed -> back to reviewer
+  const previousReviewers = dedupePeople(
+    pr.reviews
+      .filter((rev) => rev.state === 'COMMENTED' && rev.reviewer && rev.reviewer.id !== pr.author?.id)
+      .map((rev) => rev.reviewer),
+  );
+  if (previousReviewers.length > 0) {
+    const reviewerNames = previousReviewers.map((r) => r.displayName).join('، ');
+    const actions: PendingAction[] = previousReviewers.map((reviewer) => ({
+      id: `re-review:${pr.id}:${reviewer.id}`,
+      pendingKind: 'code_review',
+      pendingCategory: 'code_review',
+      actor: reviewer,
+      requestedBy: [],
+      summary: `پاسخ ثبت شده · منتظر ادامه Code Review روی ${prLabel}${authorSuffix}`,
+      sourceKind: 'pull_request',
+      sourceNumber: pr.number,
+      sourceRepoName: prRepoName,
+      sourceTitle: pr.title,
+      sourceUrl: pr.url,
+      waitingSince: pr.updatedAt || fallbackUpdatedAt,
+    }));
+
+    return {
+      pendingKind: 'code_review',
+      pendingCategory: 'code_review',
+      actions,
+      requesters: [pr.author, ...assignees, issueAuthor],
+      requestedBy: [],
+      summary: `پاسخ ثبت شده · منتظر ادامه Code Review روی ${prLabel}${authorSuffix}`,
+      requesterContext: `${prLabel} پس از پاسخ، منتظر ادامه Code Review از ${reviewerNames} است`,
+      waitingSince: pr.updatedAt || fallbackUpdatedAt,
+    };
+  }
+
+  // 7. Open ready PR with no reviewer requested and no review yet
+  return {
+    pendingKind: 'unassigned_review',
+    pendingCategory: 'code_review',
+    actions: [
+      {
+        id: `unassigned-review:${pr.id}`,
+        pendingKind: 'unassigned_review',
+        pendingCategory: 'code_review',
+        actor: null,
+        requestedBy: [],
+        summary: `${prLabel}${authorSuffix} آماده بررسی است اما هنوز Reviewer تعیین نشده`,
+        sourceKind: 'pull_request',
+        sourceNumber: pr.number,
+        sourceRepoName: prRepoName,
+        sourceTitle: pr.title,
+        sourceUrl: pr.url,
+        waitingSince: pr.updatedAt || fallbackUpdatedAt,
+      },
+    ],
+    requesters: [pr.author, ...assignees, issueAuthor],
+    requestedBy: [],
+    summary: `${prLabel}${authorSuffix} آماده بررسی است اما هنوز Reviewer تعیین نشده`,
+    requesterContext: `${prLabel} منتظر تعیین Reviewer برای Code Review است`,
+    waitingSince: pr.updatedAt || fallbackUpdatedAt,
+  };
+}
+
 function classifyActiveItem(params: {
   isClosedOrDone: boolean;
+  repoName: string;
+  itemUrl?: string | null;
   assignees: PersonInfo[];
   issueAuthor: PersonInfo | null;
   issueNumber?: number | null;
@@ -1414,10 +1904,13 @@ function classifyActiveItem(params: {
   waitingSummary: string;
   requesterContext: string | null;
   activeMentions: ActiveMention[];
+  actions: PendingAction[];
   waitingSince: string;
 } {
   const {
     isClosedOrDone,
+    repoName,
+    itemUrl = null,
     assignees,
     issueAuthor,
     issueNumber,
@@ -1442,6 +1935,7 @@ function classifyActiveItem(params: {
       waitingSummary: 'تکمیل‌شده',
       requesterContext: null,
       activeMentions: [],
+      actions: [],
       waitingSince: fallbackUpdatedAt,
     };
   }
@@ -1453,12 +1947,30 @@ function classifyActiveItem(params: {
   ) => {
     const mentionedPeople = dedupePeople(mentions.map((m) => m.mentioned));
     const mentioners = dedupePeople(mentions.map((m) => m.mentionedBy));
-    const sourceLabel = formatMentionSourceLabel(mentions, issueNumber);
+    const sourceLabel = formatMentionSourceLabel(mentions, issueNumber, repoName);
     const mentionedNames = mentionedPeople.map((p) => p.displayName).join('، ');
     const mentionerNames = mentioners.map((p) => p.displayName).join('، ');
     const byPart = mentionerNames ? ` توسط ${mentionerNames}` : '';
     const requestersWaiting = excludeSelf([...mentioners, ...baseRequesters], mentionedPeople);
     const latestAt = mentions[0]?.at || fallbackUpdatedAt;
+
+    const actions: PendingAction[] = mentions.map((m, idx) => {
+      const mBy = m.mentionedBy ? ` توسط ${m.mentionedBy.displayName}` : '';
+      const mSrc = formatMentionSourceLabel([m], issueNumber, repoName);
+      return {
+        id: `mention:${m.source}:${m.prNumber ?? issueNumber ?? 'item'}:${m.mentioned.id}:${idx}`,
+        pendingKind: 'mentioned_awaiting_response',
+        pendingCategory: category,
+        actor: m.mentioned,
+        requestedBy: m.mentionedBy ? [m.mentionedBy] : [],
+        summary: `منشن${mBy} ${mSrc} · منتظر پاسخ ${m.mentioned.displayName}`,
+        sourceKind: m.source === 'pull_request' ? 'pull_request' : 'mention',
+        sourceNumber: m.source === 'pull_request' ? (m.prNumber ?? null) : (issueNumber ?? null),
+        sourceRepoName: m.source === 'pull_request' ? (m.prRepoName || repoName) : repoName,
+        sourceUrl: itemUrl,
+        waitingSince: m.at || fallbackUpdatedAt,
+      };
+    });
 
     return {
       pendingKind: 'mentioned_awaiting_response' as const,
@@ -1469,6 +1981,7 @@ function classifyActiveItem(params: {
       waitingSummary: `منشن${byPart} ${sourceLabel} · منتظر پاسخ ${mentionedNames}`,
       requesterContext: `پس از منشن ${sourceLabel}، منتظر پاسخ ${mentionedNames}`,
       activeMentions: unansweredMentions,
+      actions,
       waitingSince: latestAt,
     };
   };
@@ -1478,294 +1991,111 @@ function classifyActiveItem(params: {
   const draftPrs = openPrs.filter((pr) => pr.isDraft);
 
   if (readyPrs.length > 0) {
-    // Helper: non-author reviewers who commented AFTER the PR's latest commit & author's latest reply
-    const getUnansweredCommenters = (pr: LinkedPullRequest): { commenters: PersonInfo[]; latestAt: string } => {
-      const authorId = pr.author?.id;
-      const authorCommentMs = pr.reviews
-        .filter((r) => r.reviewer?.id === authorId)
-        .reduce((max, r) => Math.max(max, new Date(r.submittedAt).getTime()), 0);
-      const commitMs = pr.latestCommitAt ? new Date(pr.latestCommitAt).getTime() : 0;
-      const authorLatestMs = Math.max(authorCommentMs, commitMs);
-
-      const activeCommentReviews = pr.reviews.filter((r) => {
-        if (!r.reviewer || r.reviewer.id === authorId) return false;
-        if (r.state !== 'COMMENTED') return false;
-        const revMs = new Date(r.submittedAt).getTime();
-        return revMs >= authorLatestMs;
+    // Evaluate EVERY open ready PR independently so no reviewer/author action on a second PR is ever dropped
+    const perPrResults: SinglePrClassification[] = readyPrs.map((pr) => {
+      const prMentions = unansweredMentions.filter(
+        (m) =>
+          m.source === 'pull_request' &&
+          m.prNumber === pr.number &&
+          (!m.prRepoName ||
+            !pr.repoName ||
+            m.prRepoName.toLowerCase() === pr.repoName.toLowerCase()),
+      );
+      return classifySingleReadyPr({
+        pr,
+        itemRepoName: repoName,
+        assignees,
+        issueAuthor,
+        prMentions,
+        fallbackUpdatedAt,
       });
-
-      return {
-        commenters: dedupePeople(activeCommentReviews.map((r) => r.reviewer)),
-        latestAt: activeCommentReviews[0]?.submittedAt || pr.updatedAt,
-      };
-    };
-
-    // 1. Check reviewers explicitly requested who haven't commented after latest commit yet
-    const pendingReviewersByPr = readyPrs.map((pr) => {
-      const { commenters } = getUnansweredCommenters(pr);
-      const commentedIds = new Set(commenters.map((c) => c.id));
-      const stillPending = pr.requestedReviewers.filter((r) => !commentedIds.has(r.id));
-      return { pr, stillPending };
     });
 
-    const prsAwaitingReview = pendingReviewersByPr.filter((x) => x.stillPending.length > 0);
-    if (prsAwaitingReview.length > 0) {
-      const reviewers = dedupePeople(prsAwaitingReview.flatMap((x) => x.stillPending));
-      const reviewerIds = new Set(reviewers.map((r) => r.id));
-      const extraMentions = unansweredMentions.filter((m) => !reviewerIds.has(m.mentioned.id));
-      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
-      const waitingOn = dedupePeople([...reviewers, ...extraMentioned]);
-
-      const primaryPr = prsAwaitingReview[0].pr;
-      const prNums = prsAwaitingReview.map((x) => `#${x.pr.number}`).join('، ');
-      const authorSuffix = primaryPr.author ? ` از ${primaryPr.author.displayName}` : '';
-      const reviewerNames = reviewers.map((r) => r.displayName).join('، ');
-      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
-      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
-      const mentionContextSuffix =
-        extraMentioned.length > 0 ? ` و منتظر پاسخ ${extraMentionedNames} به منشن` : '';
-
-      const requestersWaiting = excludeSelf(
-        [
-          ...prsAwaitingReview.map((x) => x.pr.author),
-          ...assignees,
-          issueAuthor,
-          ...extraMentions.map((m) => m.mentionedBy),
-        ],
-        waitingOn,
-      );
-      return {
-        pendingKind: 'code_review',
-        pendingCategory: 'code_review',
-        waitingOn,
-        requestersWaiting,
-        requestedBy: [],
-        waitingSummary: `منتظر Code Review روی PR ${prNums}${authorSuffix}${mentionSuffix}`,
-        requesterContext: `PR ${prNums} منتظر Code Review از ${reviewerNames} است${mentionContextSuffix}`,
-        activeMentions: unansweredMentions,
-        waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
-      };
-    }
-
-    // 2. Changes Requested -> PR author must fix; reviewer who requested changes is waiting on PR author
-    const prsWithChangesRequested = readyPrs.filter(
-      (pr) =>
-        pr.reviewDecision === 'CHANGES_REQUESTED' ||
-        pr.reviews.some(
-          (rev) => rev.state === 'CHANGES_REQUESTED' && rev.reviewer?.id !== pr.author?.id,
-        ),
+    const allActions: PendingAction[] = perPrResults.flatMap((r) => r.actions);
+    const allRequesters: Array<PersonInfo | null | undefined> = perPrResults.flatMap(
+      (r) => r.requesters,
     );
-    if (prsWithChangesRequested.length > 0) {
-      const authors = dedupePeople([
-        ...prsWithChangesRequested.map((pr) => pr.author),
-        ...assignees,
-      ]);
-      const requesters = dedupePeople(
-        prsWithChangesRequested.flatMap((pr) =>
-          pr.reviews
-            .filter((rev) => rev.state === 'CHANGES_REQUESTED' && rev.reviewer?.id !== pr.author?.id)
-            .map((rev) => rev.reviewer),
-        ),
-      );
+    const allRequestedBy: PersonInfo[] = dedupePeople(
+      perPrResults.flatMap((r) => r.requestedBy),
+    );
 
-      const authorIds = new Set(authors.map((a) => a.id));
-      const extraMentions = unansweredMentions.filter((m) => !authorIds.has(m.mentioned.id));
-      // If the PR author/assignee explicitly mentioned someone else for input/unblocking, hand focus to the mentioned person
-      if (
-        extraMentions.length > 0 &&
-        extraMentions.some((m) => m.mentionedBy && authorIds.has(m.mentionedBy.id))
-      ) {
-        return buildMentionClassification(
-          extraMentions,
-          [...authors, ...requesters, issueAuthor],
-          'code_review',
-        );
-      }
-
-      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
-      const waitingOn = dedupePeople([...authors, ...extraMentioned]);
-      const prNums = prsWithChangesRequested.map((pr) => `#${pr.number}`).join('، ');
-      const authorNames = authors.map((a) => a.displayName).join('، ');
-      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
-      const reqByText =
-        requesters.length > 0 ? ` (درخواست ${requesters.map((r) => r.displayName).join('، ')})` : '';
-      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
-      const requestersWaiting = excludeSelf(
-        [...requesters, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
-        waitingOn,
-      );
-      return {
-        pendingKind: 'changes_requested',
+    // Also preserve issue-level unanswered @mentions (in Issue comments)
+    const issueLevelMentions = unansweredMentions.filter((m) => m.source === 'issue');
+    const existingMentionActorIds = new Set(
+      allActions
+        .filter((a) => a.pendingKind === 'mentioned_awaiting_response' && a.actor)
+        .map((a) => a.actor!.id),
+    );
+    for (let idx = 0; idx < issueLevelMentions.length; idx += 1) {
+      const m = issueLevelMentions[idx];
+      if (existingMentionActorIds.has(m.mentioned.id)) continue;
+      const byPart = m.mentionedBy ? ` توسط ${m.mentionedBy.displayName}` : '';
+      const srcLabel = issueNumber ? `در کامنت ایشو #${issueNumber}` : 'در کامنت ایشو';
+      allActions.push({
+        id: `issue-mention:${issueNumber ?? 'item'}:${m.mentioned.id}:${idx}`,
+        pendingKind: 'mentioned_awaiting_response',
         pendingCategory: 'implementation',
-        waitingOn,
-        requestersWaiting,
-        requestedBy: requesters,
-        waitingSummary: `نیاز به اصلاح کد روی PR ${prNums}${reqByText}${mentionSuffix}`,
-        requesterContext: `پس از درخواست اصلاح، منتظر اقدام بعدی ${authorNames} روی PR ${prNums}${
-          extraMentioned.length > 0 ? ` و پاسخ ${extraMentionedNames} به منشن` : ''
-        }`,
-        activeMentions: unansweredMentions,
-        waitingSince: prsWithChangesRequested[0].updatedAt || fallbackUpdatedAt,
-      };
+        actor: m.mentioned,
+        requestedBy: m.mentionedBy ? [m.mentionedBy] : [],
+        summary: `منشن${byPart} ${srcLabel} · منتظر پاسخ ${m.mentioned.displayName}`,
+        sourceKind: 'mention',
+        sourceNumber: issueNumber ?? null,
+        sourceRepoName: repoName,
+        sourceUrl: itemUrl,
+        waitingSince: m.at || fallbackUpdatedAt,
+      });
+      allRequesters.push(m.mentionedBy);
     }
 
-    // 3. Approved -> PR author must Merge; reviewer who approved is waiting on PR author's next action
-    const approvedPrs = readyPrs.filter(
-      (pr) =>
-        pr.reviewDecision === 'APPROVED' ||
-        (pr.reviews.some((rev) => rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id) &&
-          !pr.reviews.some((rev) => rev.state === 'CHANGES_REQUESTED')),
+    // Sort PR classifications by priority to select primary status/category cleanly
+    const sortedPrResults = [...perPrResults].sort(
+      (a, b) => pendingKindPriority(a.pendingKind) - pendingKindPriority(b.pendingKind),
     );
-    if (approvedPrs.length > 0) {
-      const primaryPr = approvedPrs[0];
-      const mergers = dedupePeople([
-        ...approvedPrs.map((pr) => pr.author),
-        ...assignees,
-      ]);
-      const approvers = dedupePeople(
-        approvedPrs.flatMap((pr) =>
-          pr.reviews
-            .filter((rev) => rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id)
-            .map((rev) => rev.reviewer),
-        ),
-      );
+    const primary = sortedPrResults[0];
 
-      const mergerIds = new Set(mergers.map((m) => m.id));
-      const extraMentions = unansweredMentions.filter((m) => !mergerIds.has(m.mentioned.id));
-      const latestApprovalMs = approvedPrs.reduce((max, pr) => {
-        for (const rev of pr.reviews) {
-          if (rev.state === 'APPROVED' && rev.reviewer?.id !== pr.author?.id) {
-            const ms = new Date(rev.submittedAt).getTime();
-            if (Number.isFinite(ms) && ms > max) max = ms;
-          }
-        }
-        return max;
-      }, 0);
+    const waitingOn = dedupePeople(allActions.map((a) => a.actor));
+    const requestersWaiting = excludeSelf(allRequesters, waitingOn);
 
-      // If someone mentioned another person AFTER the approval, surface the mention directly
-      const postApprovalMentions = extraMentions.filter(
-        (m) => new Date(m.at).getTime() >= latestApprovalMs,
-      );
-      if (postApprovalMentions.length > 0) {
-        return buildMentionClassification(
-          postApprovalMentions,
-          [...mergers, ...approvers, issueAuthor],
-          'code_review',
-        );
+    // Earliest active waiting timestamp across all open PR actions
+    let earliestWaitingSince = primary.waitingSince || fallbackUpdatedAt;
+    let earliestMs = new Date(earliestWaitingSince).getTime();
+    for (const act of allActions) {
+      const ms = new Date(act.waitingSince).getTime();
+      if (Number.isFinite(ms) && (!Number.isFinite(earliestMs) || ms < earliestMs)) {
+        earliestMs = ms;
+        earliestWaitingSince = act.waitingSince;
       }
-
-      const extraMentioned = dedupePeople(extraMentions.map((m) => m.mentioned));
-      const waitingOn = dedupePeople([...mergers, ...extraMentioned]);
-      const prNums = approvedPrs.map((pr) => `#${pr.number}`).join('، ');
-      const mergerNames = mergers.map((m) => m.displayName).join('، ');
-      const extraMentionedNames = extraMentioned.map((p) => p.displayName).join('، ');
-      const approvedText =
-        approvers.length > 0 ? `تایید شده توسط ${approvers.map((a) => a.displayName).join('، ')} · ` : '';
-      const mentionSuffix = extraMentioned.length > 0 ? ` · منشن برای ${extraMentionedNames}` : '';
-      const requestersWaiting = excludeSelf(
-        [...approvers, issueAuthor, ...extraMentions.map((m) => m.mentionedBy)],
-        waitingOn,
-      );
-      return {
-        pendingKind: 'ready_to_merge',
-        pendingCategory: 'code_review',
-        waitingOn,
-        requestersWaiting,
-        requestedBy: approvers,
-        waitingSummary: `${approvedText}منتظر Merge توسط ${mergerNames} برای PR ${prNums}${mentionSuffix}`,
-        requesterContext: `پس از Approve، منتظر اقدام بعدی (Merge) از ${mergerNames} روی PR ${prNums}${
-          extraMentioned.length > 0 ? ` و پاسخ ${extraMentionedNames} به منشن` : ''
-        }`,
-        activeMentions: unansweredMentions,
-        waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
-      };
     }
 
-    // 4. Explicit unanswered @mention in a PR or linked Issue comment -> waiting on the mentioned person(s)
-    if (unansweredMentions.length > 0) {
-      const hasPrMention = unansweredMentions.some((m) => m.source === 'pull_request');
-      return buildMentionClassification(
-        unansweredMentions,
-        [...readyPrs.map((pr) => pr.author), ...assignees, issueAuthor],
-        hasPrMention ? 'code_review' : 'implementation',
-      );
+    // Build concise summary covering single-PR or multi-PR states cleanly
+    let waitingSummary = primary.summary;
+    let requesterContext = primary.requesterContext;
+
+    if (perPrResults.length > 1) {
+      const perPrBriefs = sortedPrResults.map((res) => res.summary);
+      waitingSummary = perPrBriefs.slice(0, 2).join(' · ') + (perPrBriefs.length > 2 ? ` (+${perPrBriefs.length - 2} PR دیگر)` : '');
+      const ctxBriefs = sortedPrResults.map((res) => res.requesterContext);
+      requesterContext = ctxBriefs.slice(0, 2).join(' · ');
     }
 
-    // 4b. Reviewer left a COMMENTED review / comment after latest commit -> PR author must take next action; reviewer is waiting!
-    const commentedPrs = readyPrs
-      .map((pr) => ({ pr, ...getUnansweredCommenters(pr) }))
-      .filter((x) => x.commenters.length > 0);
-    if (commentedPrs.length > 0) {
-      const primary = commentedPrs[0];
-      const authors = dedupePeople([
-        ...commentedPrs.map((x) => x.pr.author),
-        ...assignees,
-      ]);
-      const commenters = dedupePeople(commentedPrs.flatMap((x) => x.commenters));
-      const prNums = commentedPrs.map((x) => `#${x.pr.number}`).join('، ');
-      const authorNames = authors.map((a) => a.displayName).join('، ');
-      const commenterNames = commenters.map((c) => c.displayName).join('، ');
-      const requestersWaiting = excludeSelf([...commenters, issueAuthor], authors);
-      return {
-        pendingKind: 'commented_awaiting_author',
-        pendingCategory: 'implementation',
-        waitingOn: authors,
-        requestersWaiting,
-        requestedBy: commenters,
-        waitingSummary: `کامنت از ${commenterNames} روی PR ${prNums} · منتظر اقدام بعدی ${authorNames}`,
-        requesterContext: `پس از ثبت کامنت، منتظر اقدام بعدی ${authorNames} روی PR ${prNums}`,
-        activeMentions: [],
-        waitingSince: primary.latestAt || fallbackUpdatedAt,
-      };
+    if (issueLevelMentions.length > 0 && !waitingSummary.includes('منشن')) {
+      const issueMentionedNames = dedupePeople(issueLevelMentions.map((m) => m.mentioned))
+        .map((p) => p.displayName)
+        .join('، ');
+      waitingSummary += ` · منشن در ایشو برای ${issueMentionedNames}`;
     }
 
-    // 4.5 Previous reviewer commented and PR author already responded/pushed -> back to that reviewer for Code Review
-    const previousReviewers = dedupePeople(
-      readyPrs.flatMap((pr) =>
-        pr.reviews
-          .filter((rev) => rev.state === 'COMMENTED' && rev.reviewer && rev.reviewer.id !== pr.author?.id)
-          .map((rev) => rev.reviewer),
-      ),
-    );
-    if (previousReviewers.length > 0) {
-      const primaryPr = readyPrs[0];
-      const reviewerNames = previousReviewers.map((r) => r.displayName).join('، ');
-      const authorSuffix = primaryPr.author ? ` از ${primaryPr.author.displayName}` : '';
-      const requestersWaiting = excludeSelf(
-        [...readyPrs.map((pr) => pr.author), ...assignees, issueAuthor],
-        previousReviewers,
-      );
-      return {
-        pendingKind: 'code_review',
-        pendingCategory: 'code_review',
-        waitingOn: previousReviewers,
-        requestersWaiting,
-        requestedBy: [],
-        waitingSummary: `پاسخ ثبت شده · منتظر ادامه Code Review روی PR #${primaryPr.number}${authorSuffix}`,
-        requesterContext: `PR #${primaryPr.number} پس از پاسخ، منتظر ادامه Code Review از ${reviewerNames} است`,
-        activeMentions: [],
-        waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
-      };
-    }
-
-    // 5. Open ready PR with no reviewer requested and no review yet
-    const primaryPr = readyPrs[0];
-    const authorSuffix = primaryPr.author ? ` از ${primaryPr.author.displayName}` : '';
-    const requestersWaiting = dedupePeople([
-      ...readyPrs.map((pr) => pr.author),
-      ...assignees,
-      issueAuthor,
-    ]);
     return {
-      pendingKind: 'unassigned_review',
-      pendingCategory: 'code_review',
-      waitingOn: [],
+      pendingKind: primary.pendingKind,
+      pendingCategory: primary.pendingCategory,
+      waitingOn,
       requestersWaiting,
-      requestedBy: [],
-      waitingSummary: `PR #${primaryPr.number}${authorSuffix} آماده بررسی است اما هنوز Reviewer تعیین نشده`,
-      requesterContext: `PR #${primaryPr.number} منتظر تعیین Reviewer برای Code Review است`,
-      activeMentions: [],
-      waitingSince: primaryPr.updatedAt || fallbackUpdatedAt,
+      requestedBy: allRequestedBy,
+      waitingSummary,
+      requesterContext,
+      activeMentions: unansweredMentions,
+      actions: allActions,
+      waitingSince: earliestWaitingSince,
     };
   }
 
@@ -1789,6 +2119,19 @@ function classifyActiveItem(params: {
       waitingSummary: 'مسدود شده (Blocked) · منتظر رفع مانع',
       requesterContext: 'این ایشو در وضعیت مسدود (Blocked) قرار دارد',
       activeMentions: [],
+      actions: assignees.map((person) => ({
+        id: `blocked:${issueNumber ?? 'item'}:${person.id}`,
+        pendingKind: 'blocked',
+        pendingCategory: 'backlog',
+        actor: person,
+        requestedBy: [],
+        summary: 'مسدود شده (Blocked) · منتظر رفع مانع',
+        sourceKind: 'issue',
+        sourceNumber: issueNumber ?? null,
+        sourceRepoName: repoName,
+        sourceUrl: itemUrl,
+        waitingSince: fallbackUpdatedAt,
+      })),
       waitingSince: fallbackUpdatedAt,
     };
   }
@@ -1802,11 +2145,12 @@ function classifyActiveItem(params: {
     const implNames = implementers.map((i) => i.displayName).join('، ');
     const draftNote =
       draftPrs.length > 0
-        ? `در حال پیاده‌سازی · Draft PR #${draftPrs[0].number}`
+        ? `در حال پیاده‌سازی · Draft ${formatPrRefForItem(draftPrs[0], repoName)}`
         : projectStatus
           ? `منتظر پیاده‌سازی · ${projectStatus}`
           : 'منتظر پیاده‌سازی و ارسال PR';
     const requestersWaiting = excludeSelf([issueAuthor], implementers);
+    const waitingSince = draftPrs[0]?.updatedAt || fallbackUpdatedAt;
     return {
       pendingKind: 'implementation',
       pendingCategory: 'implementation',
@@ -1816,7 +2160,26 @@ function classifyActiveItem(params: {
       waitingSummary: draftNote,
       requesterContext: `ایشو منتظر پیاده‌سازی و ارسال PR توسط ${implNames} است`,
       activeMentions: [],
-      waitingSince: draftPrs[0]?.updatedAt || fallbackUpdatedAt,
+      actions: implementers.map((person) => {
+        const ownDraft = draftPrs.find((d) => d.author?.id === person.id);
+        return {
+          id: `impl:${issueNumber ?? 'item'}:${person.id}`,
+          pendingKind: 'implementation',
+          pendingCategory: 'implementation',
+          actor: person,
+          requestedBy: [],
+          summary: ownDraft
+            ? `در حال پیاده‌سازی · Draft ${formatPrRefForItem(ownDraft, repoName)}`
+            : draftNote,
+          sourceKind: ownDraft ? 'pull_request' : 'issue',
+          sourceNumber: ownDraft ? ownDraft.number : (issueNumber ?? null),
+          sourceRepoName: ownDraft?.repoName || repoName,
+          sourceTitle: ownDraft?.title || null,
+          sourceUrl: ownDraft?.url || itemUrl,
+          waitingSince: ownDraft?.updatedAt || waitingSince,
+        };
+      }),
+      waitingSince,
     };
   }
 
@@ -1830,6 +2193,7 @@ function classifyActiveItem(params: {
       waitingSummary: `در صف ${projectStatus} · هنوز به فردی واگذار نشده`,
       requesterContext: `ایشو در صف ${projectStatus} منتظر واگذاری به مسئول پیاده‌سازی است`,
       activeMentions: [],
+      actions: [],
       waitingSince: fallbackUpdatedAt,
     };
   }
@@ -1845,6 +2209,23 @@ function classifyActiveItem(params: {
       : 'ایشو باز است اما هنوز مسئول پیاده‌سازی ندارد',
     requesterContext: 'ایشو باز است و منتظر تعیین مسئول پیاده‌سازی است',
     activeMentions: [],
+    actions: [
+      {
+        id: `unassigned-impl:${issueNumber ?? 'item'}`,
+        pendingKind: 'unassigned_implementation',
+        pendingCategory: 'implementation',
+        actor: null,
+        requestedBy: [],
+        summary: projectStatus
+          ? `بدون مسئول پیاده‌سازی · ${projectStatus}`
+          : 'ایشو باز است اما هنوز مسئول پیاده‌سازی ندارد',
+        sourceKind: 'issue',
+        sourceNumber: issueNumber ?? null,
+        sourceRepoName: repoName,
+        sourceUrl: itemUrl,
+        waitingSince: fallbackUpdatedAt,
+      },
+    ],
     waitingSince: fallbackUpdatedAt,
   };
 }
@@ -1863,6 +2244,7 @@ async function fetchFullPullRequestsByIds(
   token: string,
   ids: string[],
   tracker?: RateLimitTracker,
+  signal?: AbortSignal,
 ): Promise<Map<string, RawPrNode>> {
   const result = new Map<string, RawPrNode>();
   const uniqueIds = Array.from(new Set(ids)).filter(Boolean);
@@ -1875,6 +2257,7 @@ async function fetchFullPullRequestsByIds(
       FETCH_PRS_BY_IDS_QUERY,
       { ids: batch },
       tracker,
+      signal,
     );
     for (const node of data.nodes || []) {
       if (node && node.id && node.__typename === 'PullRequest') {
@@ -1891,6 +2274,7 @@ async function resolveUnknownMentionedUsers(
   logins: string[],
   knownUsersByLogin: Map<string, PersonInfo>,
   tracker?: RateLimitTracker,
+  signal?: AbortSignal,
 ): Promise<void> {
   const now = Date.now();
   const toQuery: string[] = [];
@@ -1927,6 +2311,7 @@ async function resolveUnknownMentionedUsers(
       query,
       variables,
       tracker,
+      signal,
     );
     const expiresAt = Date.now() + USER_RESOLUTION_TTL_MS;
     for (let idx = 0; idx < toQuery.length; idx += 1) {
@@ -1988,13 +2373,22 @@ query FetchIssueBlockedBy($ids: [ID!]!) {
 async function fetchNativeBlockedBy(
   token: string,
   issueIds: string[],
+  cacheKey: string,
   tracker?: RateLimitTracker,
+  signal?: AbortSignal,
 ): Promise<Map<string, RawBlockedByIssueNode[]>> {
   const result = new Map<string, RawBlockedByIssueNode[]>();
   const uniqueIds = Array.from(new Set(issueIds)).filter(Boolean);
   if (uniqueIds.length === 0) return result;
 
+  const now = Date.now();
+  const cached = blockedByCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.map;
+  }
+
   const BATCH_SIZE = 25;
+  let schemaUnsupported = false;
   for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
     const batch = uniqueIds.slice(i, i + BATCH_SIZE);
     try {
@@ -2004,7 +2398,7 @@ async function fetchNativeBlockedBy(
           id?: string;
           blockedBy?: { nodes?: Array<RawBlockedByIssueNode | null> | null } | null;
         } | null> | null;
-      }>(token, FETCH_NATIVE_BLOCKED_BY_QUERY, { ids: batch }, tracker);
+      }>(token, FETCH_NATIVE_BLOCKED_BY_QUERY, { ids: batch }, tracker, signal);
 
       for (const node of data.nodes || []) {
         if (!node || node.__typename !== 'Issue' || !node.id) continue;
@@ -2015,11 +2409,24 @@ async function fetchNativeBlockedBy(
           result.set(node.id, blockers);
         }
       }
-    } catch {
-      // Gracefully skip if GitHub GraphQL schema/scopes do not expose blockedBy
+    } catch (err) {
+      if (err instanceof GitHubProjectError && /blockedBy|Field .* doesn't exist/i.test(err.message)) {
+        schemaUnsupported = true;
+      }
       break;
     }
   }
+
+  if (blockedByCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = blockedByCache.keys().next().value;
+    if (oldestKey) blockedByCache.delete(oldestKey);
+  }
+  blockedByCache.set(cacheKey, {
+    map: result,
+    expiresAt:
+      Date.now() + (schemaUnsupported ? BLOCKED_BY_UNSUPPORTED_TTL_MS : BLOCKED_BY_CACHE_TTL_MS),
+    unsupported: schemaUnsupported,
+  });
 
   return result;
 }
@@ -2028,6 +2435,7 @@ async function resolveExternalRefs(
   token: string,
   targets: Array<{ owner: string; repoName: string; number: number }>,
   tracker?: RateLimitTracker,
+  signal?: AbortSignal,
 ): Promise<Map<string, ResolvedExternalRef>> {
   const resolvedMap = new Map<string, ResolvedExternalRef>();
   const now = Date.now();
@@ -2096,7 +2504,7 @@ async function resolveExternalRefs(
         | null
         | undefined
       >
-    >(token, query, variables, tracker);
+    >(token, query, variables, tracker, signal);
 
     const expiresAt = Date.now() + EXTERNAL_REF_TTL_MS;
     for (let idx = 0; idx < toQuery.length; idx += 1) {
@@ -2279,9 +2687,16 @@ async function fetchGitHubProjectStatusUncached(
   authMode: 'token' | 'oauth',
   cacheKey: string,
   ownerLoginOverride?: string,
+  signal?: AbortSignal,
 ): Promise<{ result: ProjectStatusResponse; tracker: RateLimitTracker }> {
   const tracker: RateLimitTracker = { remaining: null, resetAt: null };
-  const targetProject = await findTargetProject(token, cacheKey, ownerLoginOverride, tracker);
+  const targetProject = await findTargetProject(
+    token,
+    cacheKey,
+    ownerLoginOverride,
+    tracker,
+    signal,
+  );
 
   const repoMap = new Map<string, ProjectRepo>();
   const repoMetaById = new Map<string, RepoMeta>();
@@ -2361,6 +2776,7 @@ async function fetchGitHubProjectStatusUncached(
       PROJECT_DETAILS_QUERY,
       { projectId: targetProject.id, cursor, includeRepos: pagesFetched === 0 },
       tracker,
+      signal,
     );
 
     const projectNode = page.node;
@@ -2429,8 +2845,8 @@ async function fetchGitHubProjectStatusUncached(
   }
 
   const [fullPrById, nativeBlockedByMap] = await Promise.all([
-    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker),
-    fetchNativeBlockedBy(token, openIssueContentIdsForBlockedBy, tracker),
+    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker, signal),
+    fetchNativeBlockedBy(token, openIssueContentIdsForBlockedBy, cacheKey, tracker, signal),
   ]);
 
   const allRepoOpenPrs: RawPrNode[] = [];
@@ -2522,6 +2938,7 @@ async function fetchGitHubProjectStatusUncached(
       Array.from(mentionedLoginsToResolve),
       knownUsersByLogin,
       tracker,
+      signal,
     );
   }
 
@@ -2604,18 +3021,49 @@ async function fetchGitHubProjectStatusUncached(
     return prIdByRepoKeyAndNum.get(`name:${repoMeta.name.toLowerCase()}#${ref.number}`) || null;
   };
 
+  const issueContentById = new Map<string, RawIssueNode>();
+  const nativeClosingOpenIssueIdsByPrId = new Map<string, Set<string>>();
+
   for (const item of rawItems) {
     if (item.content?.__typename === 'Issue') {
-      allIssueIdsInProject.add(item.content.id);
+      const issue = item.content;
+      allIssueIdsInProject.add(issue.id);
+      issueContentById.set(issue.id, issue);
       indexRepoKey(
         issueIdByRepoKeyAndNum,
-        item.content.repository,
-        item.content.number,
-        item.content.id,
+        issue.repository,
+        issue.number,
+        issue.id,
       );
       const { status } = extractProjectFields(item);
-      if (item.content.state === 'OPEN' && !isDoneStatus(status)) {
-        openIssueIdsInProject.add(item.content.id);
+      const isOpenInProject = issue.state === 'OPEN' && !isDoneStatus(status);
+      if (isOpenInProject) {
+        openIssueIdsInProject.add(issue.id);
+
+        // Pre-scan timeline ConnectedEvent / CrossReferencedEvent(willCloseTarget) for open project issues
+        const disconnected = new Set<string>();
+        for (const ev of issue.timelineItems?.nodes || []) {
+          if (!ev) continue;
+          if (ev.__typename === 'DisconnectedEvent' && ev.subject?.id) {
+            disconnected.add(ev.subject.id);
+          } else if (ev.__typename === 'ConnectedEvent' && ev.subject?.__typename === 'PullRequest') {
+            disconnected.delete(ev.subject.id);
+            const set = nativeClosingOpenIssueIdsByPrId.get(ev.subject.id) || new Set<string>();
+            set.add(issue.id);
+            nativeClosingOpenIssueIdsByPrId.set(ev.subject.id, set);
+          } else if (
+            ev.__typename === 'CrossReferencedEvent' &&
+            ev.source?.__typename === 'PullRequest' &&
+            ev.willCloseTarget === true
+          ) {
+            const set = nativeClosingOpenIssueIdsByPrId.get(ev.source.id) || new Set<string>();
+            set.add(issue.id);
+            nativeClosingOpenIssueIdsByPrId.set(ev.source.id, set);
+          }
+        }
+        for (const prId of disconnected) {
+          nativeClosingOpenIssueIdsByPrId.get(prId)?.delete(issue.id);
+        }
       }
     }
   }
@@ -2628,27 +3076,71 @@ async function fetchGitHubProjectStatusUncached(
         prNode,
       );
     }
+    for (const ref of prNode.closingIssuesReferences?.nodes || []) {
+      if (ref?.id && openIssueIdsInProject.has(ref.id)) {
+        const set = nativeClosingOpenIssueIdsByPrId.get(prNode.id) || new Set<string>();
+        set.add(ref.id);
+        nativeClosingOpenIssueIdsByPrId.set(prNode.id, set);
+      }
+    }
   }
 
-  // Link PRs to Issues via: (1) GitHub native closingIssuesReferences, (2) PR description/title/author comments/branch, (3) Issue description/comments
+  // Link PRs to Issues cleanly:
+  // If a PR natively closes (or belongs to) a primary open issue in its own repo (e.g., matrica-control#62 -> matrica-control#61)
+  // and ALSO references another open issue (e.g., matrica-agent#29), keep the PR owned by its primary issue and record a
+  // cross-item dependency (linked_pr_issue) on the referenced issue so reviewers are never duplicated across two issues.
   const closingPrsByIssueId = new Map<string, LinkedPullRequest[]>();
   const descriptionLinkedPrsByIssueId = new Map<string, LinkedPullRequest[]>();
+  const primaryOpenIssueIdsByPrId = new Map<string, string[]>();
+  const delegatedCrossIssuePrIdsByIssueContentId = new Map<string, Set<string>>();
+  const extraRawPrereqsByIssueContentId = new Map<string, ExtractedRawPrerequisite[]>();
   const indexedClosingPrIds = new Set<string>();
+
+  const pushExtraPrereqForIssueContent = (
+    targetIssueContentId: string,
+    sourceIssue: RawIssueNode,
+    source: 'linked_pr_issue' | 'sub_issue',
+    notedBy: PersonInfo | null,
+    notedAt: string | null,
+    sourcePrNumber: number | null,
+  ) => {
+    if (targetIssueContentId === sourceIssue.id) return;
+    const { owner } = parseOwnerAndFullName(sourceIssue.repository);
+    const list = extraRawPrereqsByIssueContentId.get(targetIssueContentId) || [];
+    list.push({
+      ref: {
+        kind: 'issue',
+        number: sourceIssue.number,
+        owner,
+        repoName: sourceIssue.repository?.name || null,
+        rawUrl: sanitizeHttpsUrl(sourceIssue.url),
+      },
+      textLabel: sourceIssue.title,
+      statusHint: sourceIssue.state === 'CLOSED' ? 'done' : 'open',
+      source,
+      fromCodeReview: false,
+      notedBy,
+      notedAt,
+      sourcePrNumber,
+    });
+    extraRawPrereqsByIssueContentId.set(targetIssueContentId, list);
+  };
 
   for (const prNode of fullPrById.values()) {
     if (indexedClosingPrIds.has(prNode.id)) continue;
     indexedClosingPrIds.add(prNode.id);
     const normalized = normalizePr(prNode);
+    const prRepoId = prNode.repository?.id || '';
+    const prAuthor = sanitizePerson(prNode.author);
 
-    const nativeLinkedIssueIds = new Set<string>();
+    const nativeAllIssueIds = new Set<string>();
     for (const ref of prNode.closingIssuesReferences?.nodes || []) {
       if (ref?.id && allIssueIdsInProject.has(ref.id)) {
-        nativeLinkedIssueIds.add(ref.id);
-        const list = closingPrsByIssueId.get(ref.id) || [];
-        list.push({ ...normalized, linkSource: 'github' });
-        closingPrsByIssueId.set(ref.id, list);
+        nativeAllIssueIds.add(ref.id);
       }
     }
+    const nativeOpenIssueIds = Array.from(nativeClosingOpenIssueIdsByPrId.get(prNode.id) || []);
+    for (const id of nativeOpenIssueIds) nativeAllIssueIds.add(id);
 
     // Parse PR description / title / author comments / branch for task links not formally set in GitHub UI
     const prAuthorLogin = (prNode.author?.login || '').toLowerCase();
@@ -2669,10 +3161,96 @@ async function fetchGitHubProjectStatusUncached(
       authorComments,
     });
 
-    const prRepoId = prNode.repository?.id || '';
+    const descTargetIssueIds: string[] = [];
     for (const ref of descRefs) {
       const targetIssueId = resolveProjectIssueId(ref, prRepoId);
-      if (!targetIssueId || nativeLinkedIssueIds.has(targetIssueId)) continue;
+      if (!targetIssueId || descTargetIssueIds.includes(targetIssueId)) continue;
+      descTargetIssueIds.push(targetIssueId);
+    }
+
+    const sameRepoNativeOpenIds = nativeOpenIssueIds.filter(
+      (id) => issueContentById.get(id)?.repository?.id === prRepoId,
+    );
+    const sameRepoDescOpenIds = descTargetIssueIds.filter(
+      (id) => openIssueIdsInProject.has(id) && issueContentById.get(id)?.repository?.id === prRepoId,
+    );
+
+    // Determine primary open issue owner(s) for this PR
+    let primaryOpenIds: string[] = [];
+    if (sameRepoNativeOpenIds.length > 0) {
+      primaryOpenIds = sameRepoNativeOpenIds;
+    } else if (nativeOpenIssueIds.length > 0) {
+      primaryOpenIds = nativeOpenIssueIds;
+    } else if (sameRepoDescOpenIds.length > 0) {
+      primaryOpenIds = sameRepoDescOpenIds;
+    }
+
+    if (primaryOpenIds.length > 0) {
+      primaryOpenIssueIdsByPrId.set(prNode.id, primaryOpenIds);
+    }
+    const primaryOpenSet = new Set(primaryOpenIds);
+
+    // Attach natively closed issues: primary open issues + any closed issues directly; delegate secondary cross-repo open issues
+    for (const issueId of nativeAllIssueIds) {
+      if (
+        openIssueIdsInProject.has(issueId) &&
+        primaryOpenSet.size > 0 &&
+        !primaryOpenSet.has(issueId)
+      ) {
+        const delegated = delegatedCrossIssuePrIdsByIssueContentId.get(issueId) || new Set<string>();
+        delegated.add(prNode.id);
+        delegatedCrossIssuePrIdsByIssueContentId.set(issueId, delegated);
+        for (const primaryId of primaryOpenIds) {
+          const primaryIssue = issueContentById.get(primaryId);
+          if (primaryIssue) {
+            pushExtraPrereqForIssueContent(
+              issueId,
+              primaryIssue,
+              'linked_pr_issue',
+              prAuthor,
+              prNode.createdAt,
+              prNode.number,
+            );
+          }
+        }
+        continue;
+      }
+
+      const list = closingPrsByIssueId.get(issueId) || [];
+      if (!list.some((existing) => existing.id === prNode.id)) {
+        list.push({ ...normalized, linkSource: 'github' });
+        closingPrsByIssueId.set(issueId, list);
+      }
+    }
+
+    // Attach description-linked issues or delegate to primary open issue when PR already belongs to another open issue
+    for (const targetIssueId of descTargetIssueIds) {
+      if (nativeAllIssueIds.has(targetIssueId)) continue;
+      if (
+        openIssueIdsInProject.has(targetIssueId) &&
+        primaryOpenSet.size > 0 &&
+        !primaryOpenSet.has(targetIssueId)
+      ) {
+        const delegated =
+          delegatedCrossIssuePrIdsByIssueContentId.get(targetIssueId) || new Set<string>();
+        delegated.add(prNode.id);
+        delegatedCrossIssuePrIdsByIssueContentId.set(targetIssueId, delegated);
+        for (const primaryId of primaryOpenIds) {
+          const primaryIssue = issueContentById.get(primaryId);
+          if (primaryIssue) {
+            pushExtraPrereqForIssueContent(
+              targetIssueId,
+              primaryIssue,
+              'linked_pr_issue',
+              prAuthor,
+              prNode.createdAt,
+              prNode.number,
+            );
+          }
+        }
+        continue;
+      }
+
       const list = descriptionLinkedPrsByIssueId.get(targetIssueId) || [];
       if (!list.some((existing) => existing.id === prNode.id)) {
         list.push({ ...normalized, linkSource: 'description' });
@@ -2681,7 +3259,7 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
-  // Also detect PR links pasted in Issue description or Issue comments
+  // Also detect PR links pasted in Issue description/comments AND reverse sub-issue/blocking cues
   for (const item of rawItems) {
     if (item.content?.__typename !== 'Issue') continue;
     const issue = item.content;
@@ -2689,6 +3267,7 @@ async function fetchGitHubProjectStatusUncached(
     const nonBotComments = (issue.comments?.nodes || [])
       .filter((c) => c && !isBotRawUser(c.author))
       .map((c) => c?.body);
+
     const prRefs = extractLinkedPrsFromIssueText({
       body: issue.body,
       comments: nonBotComments,
@@ -2698,11 +3277,53 @@ async function fetchGitHubProjectStatusUncached(
       if (!prId) continue;
       const fullPr = fullPrById.get(prId);
       if (!fullPr) continue;
+
+      const primaryOwners = primaryOpenIssueIdsByPrId.get(fullPr.id) || [];
+      if (
+        openIssueIdsInProject.has(issue.id) &&
+        primaryOwners.length > 0 &&
+        !primaryOwners.includes(issue.id)
+      ) {
+        for (const primaryId of primaryOwners) {
+          const primaryIssue = issueContentById.get(primaryId);
+          if (primaryIssue) {
+            pushExtraPrereqForIssueContent(
+              issue.id,
+              primaryIssue,
+              'linked_pr_issue',
+              sanitizePerson(fullPr.author),
+              fullPr.createdAt,
+              fullPr.number,
+            );
+          }
+        }
+        continue;
+      }
+
       const list = descriptionLinkedPrsByIssueId.get(issue.id) || [];
       if (!list.some((existing) => existing.id === fullPr.id)) {
         list.push({ ...normalizePr(fullPr), linkSource: 'description' });
         descriptionLinkedPrsByIssueId.set(issue.id, list);
       }
+    }
+
+    // Reverse dependencies: if THIS issue states "Blocks #29" / "Part of #29" / "برای تکمیل #29",
+    // then #29 depends on THIS issue.
+    const reverseTargets = extractReverseDependencyTargetsFromIssueText({
+      body: issue.body,
+      comments: nonBotComments,
+    });
+    for (const ref of reverseTargets) {
+      const parentIssueId = resolveProjectIssueId(ref, issueRepoId);
+      if (!parentIssueId || parentIssueId === issue.id) continue;
+      pushExtraPrereqForIssueContent(
+        parentIssueId,
+        issue,
+        'sub_issue',
+        sanitizePerson(issue.author),
+        issue.createdAt,
+        null,
+      );
     }
   }
 
@@ -2729,11 +3350,13 @@ async function fetchGitHubProjectStatusUncached(
 
     const connectedPrMap = new Map<string, LinkedPullRequest>();
     const explicitlyDisconnectedPrIds = new Set<string>();
+    const delegatedPrIds = delegatedCrossIssuePrIdsByIssueContentId.get(content.id) || new Set<string>();
 
     for (const ev of content.timelineItems?.nodes || []) {
       if (!ev) continue;
       if (ev.__typename === 'ConnectedEvent' && ev.subject?.__typename === 'PullRequest') {
         explicitlyDisconnectedPrIds.delete(ev.subject.id);
+        if (delegatedPrIds.has(ev.subject.id)) continue;
         const fullPr = fullPrById.get(ev.subject.id);
         connectedPrMap.set(ev.subject.id, {
           ...(fullPr ? normalizePr(fullPr) : normalizePrStub(ev.subject)),
@@ -2746,7 +3369,29 @@ async function fetchGitHubProjectStatusUncached(
         ev.__typename === 'CrossReferencedEvent' &&
         ev.source?.__typename === 'PullRequest'
       ) {
+        if (delegatedPrIds.has(ev.source.id)) continue;
         const fullPr = fullPrById.get(ev.source.id);
+        const primaryOwners = primaryOpenIssueIdsByPrId.get(ev.source.id) || [];
+        if (
+          !isClosedOrDone &&
+          primaryOwners.length > 0 &&
+          !primaryOwners.includes(content.id)
+        ) {
+          for (const primaryId of primaryOwners) {
+            const primaryIssue = issueContentById.get(primaryId);
+            if (primaryIssue) {
+              pushExtraPrereqForIssueContent(
+                content.id,
+                primaryIssue,
+                'linked_pr_issue',
+                sanitizePerson(fullPr?.author || ev.source.author),
+                ev.source.createdAt,
+                ev.source.number,
+              );
+            }
+          }
+          continue;
+        }
         const closingRefsCount = fullPr?.closingIssuesReferences?.nodes?.length || 0;
         const isSameRepoOpenDraft =
           isActiveIssue &&
@@ -2764,11 +3409,12 @@ async function fetchGitHubProjectStatusUncached(
     }
 
     for (const pr of closingPrsByIssueId.get(content.id) || []) {
+      if (delegatedPrIds.has(pr.id)) continue;
       connectedPrMap.set(pr.id, pr);
     }
 
     for (const pr of descriptionLinkedPrsByIssueId.get(content.id) || []) {
-      if (explicitlyDisconnectedPrIds.has(pr.id)) continue;
+      if (explicitlyDisconnectedPrIds.has(pr.id) || delegatedPrIds.has(pr.id)) continue;
       if (!connectedPrMap.has(pr.id)) {
         connectedPrMap.set(pr.id, pr);
       }
@@ -2801,8 +3447,11 @@ async function fetchGitHubProjectStatusUncached(
       : computeUnansweredMentions(content, linkedOpenFullPrs, resolveMentionedLogin);
 
     const issueAuthor = sanitizePerson(content.author);
+    const issueUrl = sanitizeHttpsUrl(content.url);
     const classification = classifyActiveItem({
       isClosedOrDone,
+      repoName: repo.name,
+      itemUrl: issueUrl,
       assignees,
       issueAuthor,
       issueNumber: content.number,
@@ -2812,7 +3461,7 @@ async function fetchGitHubProjectStatusUncached(
       fallbackUpdatedAt: content.updatedAt || item.updatedAt,
     });
 
-    // Collect prerequisites from native blockedBy, project fields, issue body, issue comments, and all linked PRs (including code reviews!)
+    // Collect prerequisites from native blockedBy, project fields, issue body, issue comments, linked PRs, and delegated cross-issue links
     const rawPrereqs: ExtractedRawPrerequisite[] = [];
 
     for (const blocker of nativeBlockedByMap.get(content.id) || []) {
@@ -2875,6 +3524,10 @@ async function fetchGitHubProjectStatusUncached(
       rawPrereqs.push(...collectPrTextPrerequisites(fullPr, openPrByRepoAndHeadRef));
     }
 
+    for (const extra of extraRawPrereqsByIssueContentId.get(content.id) || []) {
+      rawPrereqs.push(extra);
+    }
+
     rawPrerequisitesByItemId.set(item.id, rawPrereqs);
 
     trackedItems.push({
@@ -2882,7 +3535,7 @@ async function fetchGitHubProjectStatusUncached(
       kind: 'issue',
       number: content.number,
       title: content.title,
-      url: sanitizeHttpsUrl(content.url),
+      url: issueUrl,
       repoId: repo.id,
       repoName: repo.name,
       projectStatus,
@@ -2894,6 +3547,8 @@ async function fetchGitHubProjectStatusUncached(
       author: issueAuthor,
       linkedPrs,
       prerequisites: [],
+      externalWaitingOn: [],
+      blockingItems: [],
       ...classification,
       createdAt: content.createdAt,
       updatedAt: content.updatedAt,
@@ -2927,8 +3582,11 @@ async function fetchGitHubProjectStatusUncached(
         ? []
         : computeUnansweredMentions(null, [fullPr], resolveMentionedLogin);
 
+    const prUrl = sanitizeHttpsUrl(content.url);
     const classification = classifyActiveItem({
       isClosedOrDone,
+      repoName: repo.name,
+      itemUrl: prUrl,
       assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
       issueAuthor: normalizedPr.author,
       linkedPrs: [normalizedPr],
@@ -2958,7 +3616,7 @@ async function fetchGitHubProjectStatusUncached(
       kind: 'pull_request',
       number: content.number,
       title: content.title,
-      url: sanitizeHttpsUrl(content.url),
+      url: prUrl,
       repoId: repo.id,
       repoName: repo.name,
       projectStatus,
@@ -2968,6 +3626,8 @@ async function fetchGitHubProjectStatusUncached(
       author: normalizedPr.author,
       linkedPrs: [normalizedPr],
       prerequisites: [],
+      externalWaitingOn: [],
+      blockingItems: [],
       ...classification,
       createdAt: content.createdAt,
       updatedAt: content.updatedAt,
@@ -2984,6 +3644,8 @@ async function fetchGitHubProjectStatusUncached(
     const isClosedOrDone = isDoneStatus(projectStatus);
     const classification = classifyActiveItem({
       isClosedOrDone,
+      repoName: repo.name,
+      itemUrl: null,
       assignees,
       issueAuthor: null,
       linkedPrs: [],
@@ -3030,6 +3692,8 @@ async function fetchGitHubProjectStatusUncached(
       author: null,
       linkedPrs: [],
       prerequisites: [],
+      externalWaitingOn: [],
+      blockingItems: [],
       ...classification,
       createdAt: content.createdAt,
       updatedAt: content.updatedAt,
@@ -3049,6 +3713,8 @@ async function fetchGitHubProjectStatusUncached(
     const unansweredMentions = computeUnansweredMentions(null, [prNode], resolveMentionedLogin);
     const classification = classifyActiveItem({
       isClosedOrDone: false,
+      repoName: repo.name,
+      itemUrl: normalizedPr.url,
       assignees: assignees.length > 0 ? assignees : normalizedPr.author ? [normalizedPr.author] : [],
       issueAuthor: normalizedPr.author,
       linkedPrs: [normalizedPr],
@@ -3078,6 +3744,8 @@ async function fetchGitHubProjectStatusUncached(
       author: normalizedPr.author,
       linkedPrs: [normalizedPr],
       prerequisites: [],
+      externalWaitingOn: [],
+      blockingItems: [],
       ...classification,
       createdAt: prNode.createdAt,
       updatedAt: prNode.updatedAt,
@@ -3086,7 +3754,15 @@ async function fetchGitHubProjectStatusUncached(
 
   // Pass 2: Resolve all referenced prerequisites against project items, fetched PRs, and external GitHub refs
   const trackedItemByRepoAndNum = new Map<string, TrackedItem>();
+  const trackedItemById = new Map<string, TrackedItem>();
+  const owningTrackedItemByPrId = new Map<string, TrackedItem>();
   for (const item of trackedItems) {
+    trackedItemById.set(item.id, item);
+    for (const pr of item.linkedPrs) {
+      if (pr.state === 'OPEN' && item.pendingKind !== 'completed' && !owningTrackedItemByPrId.has(pr.id)) {
+        owningTrackedItemByPrId.set(pr.id, item);
+      }
+    }
     if (item.number === null) continue;
     const repoMeta = repoMetaById.get(item.repoId);
     trackedItemByRepoAndNum.set(`${item.repoId}#${item.number}`, item);
@@ -3134,7 +3810,12 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
-  const resolvedExternalRefs = await resolveExternalRefs(token, externalLookupTargets, tracker);
+  const resolvedExternalRefs = await resolveExternalRefs(
+    token,
+    externalLookupTargets,
+    tracker,
+    signal,
+  );
 
   const sourcePriority = (src: TaskPrerequisite['source']): number => {
     switch (src) {
@@ -3144,7 +3825,11 @@ async function fetchGitHubProjectStatusUncached(
         return 5;
       case 'pr_stack':
         return 4;
+      case 'linked_pr_issue':
+        return 4;
       case 'project_field':
+        return 3;
+      case 'sub_issue':
         return 3;
       case 'issue_body':
         return 2;
@@ -3194,6 +3879,7 @@ async function fetchGitHubProjectStatusUncached(
         const matchedTracked = findTrackedItemForRef(raw.ref, item.repoId);
         const matchedPrId = !matchedTracked ? resolveKnownPrId(raw.ref, item.repoId) : null;
         const matchedPr = matchedPrId ? fullPrById.get(matchedPrId) || null : null;
+        const matchedPrOwner = matchedPr ? owningTrackedItemByPrId.get(matchedPr.id) || null : null;
         const extKey =
           repoMeta?.owner && targetRepoName
             ? `${repoMeta.owner.toLowerCase()}/${targetRepoLower}#${raw.ref.number}`
@@ -3221,6 +3907,7 @@ async function fetchGitHubProjectStatusUncached(
           label = matchedPr.title;
           refUrl = sanitizeHttpsUrl(matchedPr.url);
           status = matchedPr.state === 'OPEN' ? 'open' : 'done';
+          linkedItemId = matchedPrOwner && matchedPrOwner.id !== item.id ? matchedPrOwner.id : null;
           resolvedRepoName = matchedPr.repository?.name || targetRepoName;
         } else if (matchedExternal) {
           refType = matchedExternal.kind;
@@ -3320,6 +4007,330 @@ async function fetchGitHubProjectStatusUncached(
     });
   }
 
+  // Pass 3: Cross-item dependency awareness
+  // - Break accidental mutual cycles (prefer explicit forward prerequisite over reverse sub_issue)
+  // - Populate blockingItems (which other open issues are waiting on THIS item)
+  // - Enrich open prerequisites with live waitingOn / pendingKind
+  // - Compute externalWaitingOn (people THIS issue is waiting on in OTHER issues/PRs)
+  // - Reclassify items whose direct work is done/blocked and are strictly waiting on external issues/PRs
+  const hasExplicitForwardPrereq = (fromId: string, toId: string): boolean => {
+    const fromItem = trackedItemById.get(fromId);
+    if (!fromItem) return false;
+    return fromItem.prerequisites.some(
+      (p) => p.linkedItemId === toId && p.source !== 'sub_issue' && p.source !== 'linked_pr_issue',
+    );
+  };
+
+  for (const item of trackedItems) {
+    if (item.prerequisites.length === 0) continue;
+    item.prerequisites = item.prerequisites.filter((p) => {
+      if (!p.linkedItemId) return true;
+      if (p.source === 'sub_issue' && hasExplicitForwardPrereq(p.linkedItemId, item.id)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  const blockingMapByTargetId = new Map<string, Map<string, DependentItemRef>>();
+  for (const item of trackedItems) {
+    if (item.pendingKind === 'completed') continue;
+    for (const prereq of item.prerequisites) {
+      if (prereq.status !== 'open' || !prereq.linkedItemId || prereq.linkedItemId === item.id) {
+        continue;
+      }
+      const target = trackedItemById.get(prereq.linkedItemId);
+      if (!target || target.pendingKind === 'completed') continue;
+      let dependents = blockingMapByTargetId.get(target.id);
+      if (!dependents) {
+        dependents = new Map<string, DependentItemRef>();
+        blockingMapByTargetId.set(target.id, dependents);
+      }
+      if (!dependents.has(item.id)) {
+        dependents.set(item.id, {
+          id: item.id,
+          kind: item.kind,
+          number: item.number,
+          repoName: item.repoName,
+          title: item.title,
+          url: item.url,
+        });
+      }
+    }
+  }
+
+  for (const item of trackedItems) {
+    const dependents = blockingMapByTargetId.get(item.id);
+    item.blockingItems = dependents ? Array.from(dependents.values()) : [];
+  }
+
+  const relationFromSource = (
+    src: TaskPrerequisite['source'],
+  ): ExternalWaitingEntry['relation'] => {
+    if (src === 'linked_pr_issue') return 'linked_pr_issue';
+    if (src === 'sub_issue') return 'sub_issue';
+    return 'prerequisite';
+  };
+
+  const formatTargetRef = (targetRepo: string, currentRepo: string, num: number | null, kind: 'issue' | 'pull_request') => {
+    const showRepo = targetRepo.toLowerCase() !== currentRepo.toLowerCase();
+    if (num == null) return targetRepo;
+    if (kind === 'pull_request') return showRepo ? `${targetRepo}#${num}` : `PR #${num}`;
+    return showRepo ? `${targetRepo}#${num}` : `#${num}`;
+  };
+
+  for (const item of trackedItems) {
+    if (item.pendingKind === 'completed') continue;
+
+    const externalEntries: ExternalWaitingEntry[] = [];
+    const seenExternalKeys = new Set<string>();
+    const pushExternal = (entry: ExternalWaitingEntry) => {
+      const key = `${entry.person?.id || 'unassigned'}|${entry.targetItemId || entry.targetRepoName}|${entry.targetNumber ?? ''}|${entry.prNumber ?? ''}|${entry.pendingKind}`;
+      if (seenExternalKeys.has(key)) return;
+      seenExternalKeys.add(key);
+      externalEntries.push(entry);
+    };
+
+    const visitedIds = new Set<string>([item.id]);
+    const queue: Array<{
+      depItem: TrackedItem;
+      relation: ExternalWaitingEntry['relation'];
+      depth: number;
+    }> = [];
+
+    for (const prereq of item.prerequisites) {
+      if (prereq.status !== 'open') continue;
+
+      if (prereq.linkedItemId) {
+        const depItem = trackedItemById.get(prereq.linkedItemId);
+        if (depItem && depItem.pendingKind !== 'completed') {
+          prereq.waitingOn = depItem.waitingOn;
+          prereq.pendingKind = depItem.pendingKind;
+          if (!visitedIds.has(depItem.id)) {
+            visitedIds.add(depItem.id);
+            queue.push({
+              depItem,
+              relation: relationFromSource(prereq.source),
+              depth: 1,
+            });
+          }
+          continue;
+        }
+      }
+
+      // Open PR prerequisite not represented by a linked TrackedItem (e.g., stacked PR outside project)
+      if (prereq.refType === 'pull_request' && prereq.refNumber != null) {
+        const prId = resolveKnownPrId(
+          {
+            kind: 'pull_request',
+            number: prereq.refNumber,
+            owner: null,
+            repoName: prereq.refRepoName || null,
+            rawUrl: prereq.refUrl || null,
+          },
+          item.repoId,
+        );
+        const fullPr = prId ? fullPrById.get(prId) || null : null;
+        if (fullPr && fullPr.state === 'OPEN') {
+          const normalizedPr = normalizePr(fullPr);
+          const prRepoName = normalizedPr.repoName || prereq.refRepoName || item.repoName;
+          const prMentions = computeUnansweredMentions(null, [fullPr], resolveMentionedLogin);
+          const prAssignees = dedupePeople(
+            (fullPr.assignees?.nodes || []).map((a) => sanitizePerson(a)),
+          );
+          const prClass = classifyActiveItem({
+            isClosedOrDone: false,
+            repoName: prRepoName,
+            itemUrl: normalizedPr.url,
+            assignees: prAssignees.length > 0 ? prAssignees : normalizedPr.author ? [normalizedPr.author] : [],
+            issueAuthor: normalizedPr.author,
+            linkedPrs: [normalizedPr],
+            unansweredMentions: prMentions,
+            projectStatus: normalizedPr.isDraft ? 'Draft PR' : 'Open PR',
+            fallbackUpdatedAt: fullPr.updatedAt,
+          });
+          prereq.waitingOn = prClass.waitingOn;
+          prereq.pendingKind = prClass.pendingKind;
+          const prActions = prClass.actions.length > 0 ? prClass.actions : [];
+          if (prActions.length > 0) {
+            for (const act of prActions) {
+              pushExternal({
+                id: `ext:${item.id}:pr:${fullPr.id}:${act.actor?.id || 'unassigned'}:${act.pendingKind}`,
+                person: act.actor,
+                pendingKind: act.pendingKind,
+                pendingCategory: act.pendingCategory,
+                summary: act.summary,
+                targetKind: 'pull_request',
+                targetItemId: null,
+                targetRepoName: prRepoName,
+                targetNumber: fullPr.number,
+                targetTitle: fullPr.title,
+                targetUrl: normalizedPr.url,
+                prNumber: fullPr.number,
+                prRepoName,
+                prUrl: normalizedPr.url,
+                relation: relationFromSource(prereq.source),
+                waitingSince: act.waitingSince || fullPr.updatedAt,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Traverse open dependent TrackedItems (depth <= 2) to collect the actual actors in other issues/PRs
+    while (queue.length > 0) {
+      const { depItem, relation, depth } = queue.shift()!;
+      const depActions = depItem.actions || [];
+      const concreteActions = depActions.filter(
+        (a) =>
+          a.actor !== null ||
+          a.pendingKind === 'unassigned_review' ||
+          a.pendingKind === 'unassigned_implementation',
+      );
+
+      if (concreteActions.length > 0) {
+        for (const act of concreteActions) {
+          pushExternal({
+            id: `ext:${item.id}:${depItem.id}:${act.actor?.id || 'unassigned'}:${act.sourceNumber ?? 'none'}:${act.pendingKind}`,
+            person: act.actor,
+            pendingKind: act.pendingKind,
+            pendingCategory: act.pendingCategory,
+            summary: act.summary,
+            targetKind: depItem.kind === 'pull_request' ? 'pull_request' : 'issue',
+            targetItemId: depItem.id,
+            targetRepoName: depItem.repoName,
+            targetNumber: depItem.number,
+            targetTitle: depItem.title,
+            targetUrl: depItem.url,
+            prNumber: act.sourceKind === 'pull_request' ? act.sourceNumber : null,
+            prRepoName: act.sourceKind === 'pull_request' ? act.sourceRepoName : null,
+            prUrl: act.sourceKind === 'pull_request' ? (act.sourceUrl ?? null) : null,
+            relation,
+            waitingSince: act.waitingSince || depItem.waitingSince,
+          });
+        }
+      } else if (depItem.waitingOn.length > 0) {
+        for (const person of depItem.waitingOn) {
+          pushExternal({
+            id: `ext:${item.id}:${depItem.id}:${person.id}:${depItem.pendingKind}`,
+            person,
+            pendingKind: depItem.pendingKind,
+            pendingCategory: depItem.pendingCategory,
+            summary: depItem.waitingSummary,
+            targetKind: depItem.kind === 'pull_request' ? 'pull_request' : 'issue',
+            targetItemId: depItem.id,
+            targetRepoName: depItem.repoName,
+            targetNumber: depItem.number,
+            targetTitle: depItem.title,
+            targetUrl: depItem.url,
+            relation,
+            waitingSince: depItem.waitingSince,
+          });
+        }
+      } else {
+        // Dep item has no direct actors (e.g., backlog/blocked/itself waiting on another issue)
+        let enqueuedChild = false;
+        if (depth < 2) {
+          for (const subPrereq of depItem.prerequisites) {
+            if (subPrereq.status !== 'open' || !subPrereq.linkedItemId) continue;
+            if (visitedIds.has(subPrereq.linkedItemId)) continue;
+            const subItem = trackedItemById.get(subPrereq.linkedItemId);
+            if (!subItem || subItem.pendingKind === 'completed') continue;
+            visitedIds.add(subItem.id);
+            queue.push({ depItem: subItem, relation, depth: depth + 1 });
+            enqueuedChild = true;
+          }
+        }
+        if (!enqueuedChild) {
+          pushExternal({
+            id: `ext:${item.id}:${depItem.id}:unassigned:${depItem.pendingKind}`,
+            person: null,
+            pendingKind: depItem.pendingKind,
+            pendingCategory: depItem.pendingCategory,
+            summary: depItem.waitingSummary,
+            targetKind: depItem.kind === 'pull_request' ? 'pull_request' : 'issue',
+            targetItemId: depItem.id,
+            targetRepoName: depItem.repoName,
+            targetNumber: depItem.number,
+            targetTitle: depItem.title,
+            targetUrl: depItem.url,
+            relation,
+            waitingSince: depItem.waitingSince,
+          });
+        }
+      }
+    }
+
+    item.externalWaitingOn = externalEntries;
+
+    // If this issue has NO open direct PRs and NO unanswered direct mentions, and is waiting on
+    // actions in OTHER issues/PRs (e.g., In review / already has merged PR / blocked / waiting on someone else),
+    // reclassify it to waiting_on_external so it neither blames its assignee nor duplicates external actors' queues.
+    const hasOpenDirectPr = item.linkedPrs.some((pr) => pr.state === 'OPEN');
+    const hasDirectMentions = (item.activeMentions?.length || 0) > 0;
+    if (
+      item.pendingKind !== 'backlog' &&
+      !hasOpenDirectPr &&
+      !hasDirectMentions &&
+      externalEntries.length > 0
+    ) {
+      const hasMergedDirectPr = item.linkedPrs.some((pr) => pr.state === 'MERGED');
+      const inReview = isInReviewStatus(item.projectStatus);
+      const isBlocked = item.pendingKind === 'blocked';
+      const assigneeIds = new Set(item.assignees.map((a) => a.id));
+      const hasExternalOtherActor = externalEntries.some(
+        (e) => e.person && !assigneeIds.has(e.person.id),
+      );
+      const hasUnassignedExternal = externalEntries.some((e) => !e.person);
+
+      if (hasMergedDirectPr || inReview || isBlocked || hasExternalOtherActor || hasUnassignedExternal) {
+        const externalPeople = dedupePeople(externalEntries.map((e) => e.person));
+        const targetRefs = Array.from(
+          new Set(
+            externalEntries.map((e) =>
+              formatTargetRef(e.targetRepoName, item.repoName, e.targetNumber, e.targetKind),
+            ),
+          ),
+        );
+        const targetText = targetRefs.slice(0, 2).join('، ') + (targetRefs.length > 2 ? ` (+${targetRefs.length - 2})` : '');
+        const peopleText = externalPeople.map((p) => p.displayName).join('، ');
+
+        item.pendingKind = 'waiting_on_external';
+        item.pendingCategory = externalEntries.some((e) => e.pendingCategory === 'code_review')
+          ? 'code_review'
+          : 'implementation';
+        item.waitingOn = [];
+        item.actions = [];
+        item.requestedBy = [];
+        item.requestersWaiting = dedupePeople([
+          ...item.assignees,
+          item.author,
+          ...item.requestersWaiting,
+        ]);
+        item.waitingSummary =
+          externalPeople.length > 0
+            ? `منتظر اقدام ${peopleText} در ${targetText}`
+            : `منتظر تکمیل ${targetText}`;
+        item.requesterContext =
+          externalPeople.length > 0
+            ? `این ایشو منتظر اقدام ${peopleText} در موارد مرتبط (${targetText}) است`
+            : `این ایشو منتظر تکمیل موارد مرتبط (${targetText}) است`;
+
+        let earliestIso = item.waitingSince;
+        let earliestMs = new Date(earliestIso).getTime();
+        for (const ext of externalEntries) {
+          const ms = new Date(ext.waitingSince).getTime();
+          if (Number.isFinite(ms) && (!Number.isFinite(earliestMs) || ms < earliestMs)) {
+            earliestMs = ms;
+            earliestIso = ext.waitingSince;
+          }
+        }
+        item.waitingSince = earliestIso;
+      }
+    }
+  }
+
   const summary = {
     totalPending: 0,
     activePending: 0,
@@ -3363,6 +4374,7 @@ async function fetchGitHubProjectStatusUncached(
         }
         break;
       case 'mentioned_awaiting_response':
+      case 'waiting_on_external':
         summary.activePending += 1;
         if (item.pendingCategory === 'code_review') {
           summary.codeReviewPending += 1;
@@ -3477,23 +4489,36 @@ export async function fetchGitHubProjectStatus(
     if (!forceRefresh && cached.expiresAt > now) {
       return cached.data;
     }
-    if (forceRefresh && now - cached.fetchedAtMs < MIN_FORCE_REFRESH_INTERVAL_MS) {
+    if (
+      forceRefresh &&
+      !cached.isStaleFallback &&
+      now - cached.fetchedAtMs < MIN_FORCE_REFRESH_INTERVAL_MS
+    ) {
       return cached.data;
     }
   }
 
   const existingInFlight = inFlightRequests.get(cacheKey);
   if (existingInFlight) {
-    return existingInFlight;
+    if (now - existingInFlight.startedAtMs < IN_FLIGHT_MAX_AGE_MS) {
+      return existingInFlight.promise;
+    }
+    // Evict any stuck in-flight entry so refreshes can never deadlock
+    inFlightRequests.delete(cacheKey);
   }
 
-  const requestPromise = (async () => {
+  const syncController = new AbortController();
+  const overallTimeoutId = setTimeout(() => syncController.abort(), OVERALL_SYNC_TIMEOUT_MS);
+
+  let requestPromise: Promise<ProjectStatusResponse> | undefined;
+  requestPromise = (async () => {
     try {
       const { result, tracker } = await fetchGitHubProjectStatusUncached(
         token,
         authMode,
         cacheKey,
         ownerLoginOverride,
+        syncController.signal,
       );
       const completedAt = Date.now();
       const ttlMs =
@@ -3515,29 +4540,36 @@ export async function fetchGitHubProjectStatus(
         data: result,
         fetchedAtMs: completedAt,
         expiresAt: completedAt + ttlMs,
+        isStaleFallback: false,
       });
 
       return result;
     } catch (err) {
       const stale = responseCache.get(cacheKey);
-      const isRecoverable =
-        err instanceof GitHubProjectError &&
-        (err.code === 'RATE_LIMITED' || err.status >= 500);
+      const isRateLimit = err instanceof GitHubProjectError && err.code === 'RATE_LIMITED';
+      const isTransientServer = err instanceof GitHubProjectError && err.status >= 500;
 
       if (
-        isRecoverable &&
+        (isRateLimit || isTransientServer) &&
         stale &&
         Date.now() - stale.fetchedAtMs < STALE_FALLBACK_MAX_AGE_MS
       ) {
-        stale.expiresAt = Date.now() + LOW_QUOTA_CACHE_TTL_MS;
+        // Keep transient 5xx backoff short (20s) so the next sync recovers quickly; allow manual refresh to bypass
+        stale.expiresAt =
+          Date.now() + (isRateLimit ? LOW_QUOTA_CACHE_TTL_MS : TRANSIENT_ERROR_BACKOFF_MS);
+        stale.isStaleFallback = true;
         return stale.data;
       }
       throw err;
     } finally {
-      inFlightRequests.delete(cacheKey);
+      clearTimeout(overallTimeoutId);
+      const current = inFlightRequests.get(cacheKey);
+      if (current && current.promise === requestPromise) {
+        inFlightRequests.delete(cacheKey);
+      }
     }
   })();
 
-  inFlightRequests.set(cacheKey, requestPromise);
+  inFlightRequests.set(cacheKey, { promise: requestPromise, startedAtMs: now });
   return requestPromise;
 }

@@ -47,8 +47,59 @@ type ActionFilter = 'active' | 'implementation' | 'code_review' | 'backlog_block
 type SortMode = 'oldest_waiting' | 'recent_updated' | 'repo';
 
 const AUTO_SYNC_SECONDS = 30;
+const AUTH_FETCH_TIMEOUT_MS = 12_000;
+const STATUS_FETCH_TIMEOUT_MS = 35_000;
+const IN_FLIGHT_WATCHDOG_MS = 45_000;
 const SNAPSHOT_STORAGE_KEY = 'riton-last-project-snapshot-v1';
 const BASE_TITLE = 'Riton Hackathon ID 2026 — وضعیت موارد در انتظار';
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<{ response: Response; data: T }> {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason);
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const data = await parseJsonResponse<T>(response);
+    return { response, data };
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error('Request timed out');
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+    if (parentSignal) {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
+}
 
 function loadCachedSnapshot(): ProjectStatusResponse | null {
   if (typeof window === 'undefined') return null;
@@ -104,10 +155,19 @@ function detectNewNotifications(
 
     const prev = prevMap.get(item.id);
     const meta = PENDING_KIND_META[item.pendingKind];
+    const externalActorNames = Array.from(
+      new Set(
+        (item.externalWaitingOn ?? [])
+          .map((e) => e.person?.displayName)
+          .filter((name): name is string => Boolean(name)),
+      ),
+    );
     const actorsText =
       item.waitingOn.length > 0
         ? `منتظر اقدام ${item.waitingOn.map((p) => p.displayName).join('، ')}`
-        : meta.label;
+        : item.pendingKind === 'waiting_on_external' && externalActorNames.length > 0
+          ? `منتظر اقدام ${externalActorNames.join('، ')} در موارد دیگر`
+          : meta.label;
     const refLabel =
       item.number !== null
         ? item.kind === 'pull_request'
@@ -202,6 +262,11 @@ export default function App() {
 
   const prevItemsRef = useRef<TrackedItem[] | null>(null);
   const inFlightRef = useRef(false);
+  const inFlightStartedAtRef = useRef<number>(0);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef<number>(0);
+  const consecutiveFailuresRef = useRef<number>(0);
+  const isAuthenticatedRef = useRef<boolean>(false);
   const itemsByIdRef = useRef<Map<string, TrackedItem>>(new Map());
   const nextSyncAtRef = useRef<number>(Date.now() + AUTO_SYNC_SECONDS * 1000);
 
@@ -304,8 +369,24 @@ export default function App() {
   const loadProjectStatus = useCallback(
     async (options: { forceRefresh?: boolean; silent?: boolean } = {}) => {
       const { forceRefresh = false, silent = false } = options;
-      if (inFlightRef.current) return;
+
+      const activeAborted = Boolean(activeControllerRef.current?.signal.aborted);
+      if (inFlightRef.current && !activeAborted) {
+        const ageMs = Date.now() - inFlightStartedAtRef.current;
+        if (!forceRefresh && ageMs < IN_FLIGHT_WATCHDOG_MS) {
+          return;
+        }
+        // Manual refresh or stalled background sync: abort the stale request and start fresh
+        activeControllerRef.current?.abort();
+        activeControllerRef.current = null;
+      }
+
+      const reqId = ++requestSeqRef.current;
+      const isLatest = () => requestSeqRef.current === reqId;
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
       inFlightRef.current = true;
+      inFlightStartedAtRef.current = Date.now();
 
       if (!silent) {
         if (forceRefresh) setRefreshing(true);
@@ -315,57 +396,88 @@ export default function App() {
       }
 
       try {
-        const authRes = await fetch('/api/auth/status', {
-          credentials: 'include',
-          cache: 'no-store',
-        });
-        const authJson = await parseJsonResponse<AuthStatusResponse>(authRes);
-        if (!authRes.ok) {
-          throw new NonJsonResponseError(authRes.status, false);
-        }
-        setAuthStatus(authJson);
+        // Skip redundant /api/auth/status round-trip on silent background ticks once authenticated
+        if (!silent || !isAuthenticatedRef.current) {
+          const { response: authRes, data: authJson } =
+            await fetchJsonWithTimeout<AuthStatusResponse>(
+              '/api/auth/status',
+              AUTH_FETCH_TIMEOUT_MS,
+              controller.signal,
+            );
+          if (!isLatest()) return;
+          if (!authRes.ok) {
+            throw new NonJsonResponseError(authRes.status, false);
+          }
+          setAuthStatus(authJson);
+          isAuthenticatedRef.current = Boolean(authJson.authenticated);
 
-        if (!authJson.authenticated) {
-          setData(null);
-          prevItemsRef.current = null;
-          setErrorCode('NEEDS_AUTH');
-          return;
+          if (!authJson.authenticated) {
+            setData(null);
+            prevItemsRef.current = null;
+            setErrorCode('NEEDS_AUTH');
+            return;
+          }
         }
 
         const endpoint = forceRefresh ? '/api/project-status?refresh=1' : '/api/project-status';
-        const resp = await fetch(endpoint, {
-          credentials: 'include',
-          cache: 'no-store',
-        });
-        const payload = await parseJsonResponse<
+        const { response: resp, data: payload } = await fetchJsonWithTimeout<
           ProjectStatusResponse & {
             code?: string;
             error?: string;
             resetAt?: string | null;
+            oauthConfigured?: boolean;
           }
-        >(resp);
+        >(endpoint, STATUS_FETCH_TIMEOUT_MS, controller.signal);
+        if (!isLatest()) return;
 
         if (!resp.ok) {
-          if (payload.code === 'RATE_LIMITED' && payload.resetAt) {
-            setRateLimitResetAt(payload.resetAt);
-          }
-          if (!silent || payload.code === 'RATE_LIMITED') {
-            setErrorCode(payload.code || 'API_ERROR');
-            setErrorMessage(payload.error || 'خطا در دریافت اطلاعات از گیتهاب.');
-          }
           if (payload.code === 'NEEDS_AUTH' || payload.code === 'UNAUTHORIZED') {
+            isAuthenticatedRef.current = false;
+            setAuthStatus((prev) => ({
+              authenticated: false,
+              authMode: 'none',
+              oauthConfigured: Boolean(payload.oauthConfigured ?? prev?.oauthConfigured),
+              user: null,
+            }));
             setData(null);
             prevItemsRef.current = null;
-          } else if (payload.code === 'RATE_LIMITED') {
+            setErrorCode(payload.code);
+            setErrorMessage(payload.error || null);
+            return;
+          }
+
+          if (payload.code === 'RATE_LIMITED') {
+            if (payload.resetAt) {
+              setRateLimitResetAt(payload.resetAt);
+            }
+            setErrorCode('RATE_LIMITED');
+            setErrorMessage(payload.error || 'سهمیه درخواست‌های گیتهاب موقتاً تکمیل شده است.');
             setData((current) => {
               if (current) return current;
               const cached = loadCachedSnapshot();
               if (cached) prevItemsRef.current = cached.items;
               return cached;
             });
+            return;
+          }
+
+          consecutiveFailuresRef.current += 1;
+          const retrySeconds = Math.min(60, AUTO_SYNC_SECONDS + consecutiveFailuresRef.current * 10);
+          nextSyncAtRef.current = Date.now() + retrySeconds * 1000;
+          setSecondsUntilSync(retrySeconds);
+
+          if (!silent || consecutiveFailuresRef.current >= 2) {
+            setErrorCode(payload.code || 'API_ERROR');
+            setErrorMessage(
+              payload.error ||
+                'خطا در دریافت اطلاعات از گیتهاب. همگام‌سازی خودکار مجدداً تلاش می‌کند.',
+            );
           }
           return;
         }
+
+        consecutiveFailuresRef.current = 0;
+        isAuthenticatedRef.current = true;
 
         if (prevItemsRef.current !== null) {
           const detected = detectNewNotifications(prevItemsRef.current, payload.items);
@@ -389,14 +501,30 @@ export default function App() {
           return payload.items.find((it) => it.id === current.id) || current;
         });
       } catch (err) {
+        // Ignore aborts caused by a newer request superseding this one or component unmount
+        if (!isLatest() || controller.signal.aborted) {
+          return;
+        }
+
+        consecutiveFailuresRef.current += 1;
+        const retrySeconds = Math.min(60, AUTO_SYNC_SECONDS + consecutiveFailuresRef.current * 10);
+        nextSyncAtRef.current = Date.now() + retrySeconds * 1000;
+        setSecondsUntilSync(retrySeconds);
+
+        const isTimeout = err instanceof Error && err.name === 'TimeoutError';
+        const message =
+          err instanceof NonJsonResponseError
+            ? err.message
+            : isTimeout
+              ? 'پاسخ گیتهاب بیش از حد طول کشید. همگام‌سازی خودکار مجدداً تلاش می‌کند.'
+              : 'امکان ارتباط با سرور وجود ندارد. همگام‌سازی خودکار مجدداً تلاش می‌کند.';
+
+        if (!silent || consecutiveFailuresRef.current >= 2) {
+          setErrorCode(err instanceof NonJsonResponseError ? 'API_ERROR' : 'NETWORK_ERROR');
+          setErrorMessage(message);
+        }
+
         if (!silent) {
-          if (err instanceof NonJsonResponseError) {
-            setErrorCode('API_ERROR');
-            setErrorMessage(err.message);
-          } else {
-            setErrorCode('NETWORK_ERROR');
-            setErrorMessage('امکان ارتباط با سرور وجود ندارد. لطفاً دوباره تلاش کنید.');
-          }
           setData((current) => {
             if (current) return current;
             const cached = loadCachedSnapshot();
@@ -405,8 +533,9 @@ export default function App() {
           });
         }
       } finally {
-        inFlightRef.current = false;
-        if (!silent) {
+        if (isLatest()) {
+          inFlightRef.current = false;
+          activeControllerRef.current = null;
           setLoading(false);
           setRefreshing(false);
         }
@@ -417,27 +546,48 @@ export default function App() {
 
   useEffect(() => {
     loadProjectStatus({ forceRefresh: false, silent: false });
+    return () => {
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
+      inFlightRef.current = false;
+    };
   }, [loadProjectStatus]);
 
-  // 30-second wall-clock automatic sync timer (drift-free, works in background tabs & catches up on focus)
+  // 30-second wall-clock automatic sync timer with stall watchdog & wake/reconnect self-healing
   useEffect(() => {
     if (!autoSyncEnabled || !authStatus?.authenticated) return;
 
     const tick = () => {
-      if (rateLimitResetAt) {
-        const resetMs = new Date(rateLimitResetAt).getTime();
-        if (Number.isFinite(resetMs) && Date.now() < resetMs) {
-          return;
-        }
+      const now = Date.now();
+
+      // Watchdog: never allow a stalled request to permanently block future syncs
+      if (inFlightRef.current && now - inFlightStartedAtRef.current >= IN_FLIGHT_WATCHDOG_MS) {
+        activeControllerRef.current?.abort();
+        activeControllerRef.current = null;
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
       }
 
-      const now = Date.now();
+      if (rateLimitResetAt) {
+        const resetMs = new Date(rateLimitResetAt).getTime();
+        if (Number.isFinite(resetMs) && now < resetMs) {
+          setSecondsUntilSync(Math.ceil((resetMs - now) / 1000));
+          return;
+        }
+        // Rate-limit window has passed — clear pause and sync immediately
+        setRateLimitResetAt(null);
+        nextSyncAtRef.current = now;
+      }
+
       const remainingMs = nextSyncAtRef.current - now;
       if (remainingMs <= 0) {
-        nextSyncAtRef.current = now + AUTO_SYNC_SECONDS * 1000;
-        setSecondsUntilSync(AUTO_SYNC_SECONDS);
         if (!inFlightRef.current) {
+          nextSyncAtRef.current = now + AUTO_SYNC_SECONDS * 1000;
+          setSecondsUntilSync(AUTO_SYNC_SECONDS);
           void loadProjectStatus({ forceRefresh: false, silent: true });
+        } else {
+          setSecondsUntilSync(0);
         }
       } else {
         setSecondsUntilSync(Math.ceil(remainingMs / 1000));
@@ -445,16 +595,37 @@ export default function App() {
     };
 
     const timer = window.setInterval(tick, 1000);
+
     const handleVisibilityChange = () => {
       if (!document.hidden) {
+        if (consecutiveFailuresRef.current > 0) {
+          nextSyncAtRef.current = Math.min(nextSyncAtRef.current, Date.now());
+        }
         tick();
       }
     };
+
+    const handleFocus = () => {
+      if (consecutiveFailuresRef.current > 0) {
+        nextSyncAtRef.current = Math.min(nextSyncAtRef.current, Date.now());
+      }
+      tick();
+    };
+
+    const handleOnline = () => {
+      nextSyncAtRef.current = Date.now();
+      tick();
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
 
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
     };
   }, [autoSyncEnabled, authStatus?.authenticated, rateLimitResetAt, loadProjectStatus]);
 
@@ -571,6 +742,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    activeControllerRef.current?.abort();
+    activeControllerRef.current = null;
+    inFlightRef.current = false;
+    isAuthenticatedRef.current = false;
+    consecutiveFailuresRef.current = 0;
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -625,26 +801,10 @@ export default function App() {
     });
   }, [data]);
 
-  const filteredItems = useMemo<TrackedItem[]>(() => {
-    if (!data) return [];
-    const q = searchQuery.trim().toLowerCase();
-
-    const matches = data.items.filter((item) => {
+  const matchesCommonFilters = useCallback(
+    (item: TrackedItem) => {
       if (!showCompleted && item.pendingKind === 'completed') return false;
       if (selectedRepoId && item.repoId !== selectedRepoId) return false;
-
-      if (selectedPersonId) {
-        if (viewMode === 'waiting_for') {
-          if (!item.requestersWaiting.some((p) => p.id === selectedPersonId)) return false;
-        } else if (viewMode === 'action_by') {
-          if (!item.waitingOn.some((p) => p.id === selectedPersonId)) return false;
-        } else {
-          const involved =
-            item.waitingOn.some((p) => p.id === selectedPersonId) ||
-            item.requestersWaiting.some((p) => p.id === selectedPersonId);
-          if (!involved) return false;
-        }
-      }
 
       if (item.pendingKind !== 'completed') {
         if (actionFilter === 'active') {
@@ -652,25 +812,35 @@ export default function App() {
             return false;
           }
         } else if (actionFilter === 'implementation') {
+          const hasImplAction = (item.actions ?? []).some(
+            (a) => a.pendingCategory === 'implementation',
+          );
           if (
+            !hasImplAction &&
             item.pendingKind !== 'implementation' &&
             item.pendingKind !== 'changes_requested' &&
             item.pendingKind !== 'commented_awaiting_author' &&
             item.pendingKind !== 'unassigned_implementation' &&
             !(
-              item.pendingKind === 'mentioned_awaiting_response' &&
+              (item.pendingKind === 'mentioned_awaiting_response' ||
+                item.pendingKind === 'waiting_on_external') &&
               item.pendingCategory === 'implementation'
             )
           ) {
             return false;
           }
         } else if (actionFilter === 'code_review') {
+          const hasReviewAction = (item.actions ?? []).some(
+            (a) => a.pendingCategory === 'code_review',
+          );
           if (
+            !hasReviewAction &&
             item.pendingKind !== 'code_review' &&
             item.pendingKind !== 'ready_to_merge' &&
             item.pendingKind !== 'unassigned_review' &&
             !(
-              item.pendingKind === 'mentioned_awaiting_response' &&
+              (item.pendingKind === 'mentioned_awaiting_response' ||
+                item.pendingKind === 'waiting_on_external') &&
               item.pendingCategory === 'code_review'
             )
           ) {
@@ -683,6 +853,7 @@ export default function App() {
         }
       }
 
+      const q = searchQuery.trim().toLowerCase();
       if (q) {
         const haystack = [
           item.title,
@@ -694,9 +865,16 @@ export default function App() {
           ...item.waitingOn.map((p) => `${p.displayName} ${p.handle || ''}`),
           ...item.requestersWaiting.map((p) => `${p.displayName} ${p.handle || ''}`),
           ...item.assignees.map((p) => `${p.displayName} ${p.handle || ''}`),
-          ...item.linkedPrs.map((pr) => `#${pr.number} ${pr.title}`),
+          ...item.linkedPrs.map((pr) => `${pr.repoName || ''} #${pr.number} ${pr.title}`),
           ...(item.prerequisites ?? []).map(
-            (pr) => `${pr.refNumber != null ? `#${pr.refNumber}` : ''} ${pr.label}`,
+            (pr) => `${pr.refRepoName || ''} ${pr.refNumber != null ? `#${pr.refNumber}` : ''} ${pr.label}`,
+          ),
+          ...(item.externalWaitingOn ?? []).map(
+            (ext) =>
+              `${ext.person ? `${ext.person.displayName} ${ext.person.handle || ''}` : ''} ${ext.targetRepoName} ${ext.targetNumber != null ? `#${ext.targetNumber}` : ''} ${ext.targetTitle}`,
+          ),
+          ...(item.blockingItems ?? []).map(
+            (dep) => `${dep.repoName} ${dep.number != null ? `#${dep.number}` : ''} ${dep.title}`,
           ),
         ]
           .join(' ')
@@ -705,31 +883,64 @@ export default function App() {
       }
 
       return true;
+    },
+    [showCompleted, selectedRepoId, actionFilter, searchQuery],
+  );
+
+  const sortTrackedItems = useCallback(
+    (list: TrackedItem[]) =>
+      [...list].sort((a, b) => {
+        if (a.pendingKind === 'completed' && b.pendingKind !== 'completed') return 1;
+        if (a.pendingKind !== 'completed' && b.pendingKind === 'completed') return -1;
+
+        if (sortMode === 'recent_updated') {
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        }
+        if (sortMode === 'repo') {
+          const repoCmp = a.repoName.localeCompare(b.repoName);
+          if (repoCmp !== 0) return repoCmp;
+        }
+        return new Date(a.waitingSince).getTime() - new Date(b.waitingSince).getTime();
+      }),
+    [sortMode],
+  );
+
+  const filteredItems = useMemo<TrackedItem[]>(() => {
+    if (!data) return [];
+
+    const matches = data.items.filter((item) => {
+      if (!matchesCommonFilters(item)) return false;
+
+      if (selectedPersonId) {
+        if (viewMode === 'waiting_for') {
+          if (!item.requestersWaiting.some((p) => p.id === selectedPersonId)) return false;
+        } else if (viewMode === 'action_by') {
+          if (!item.waitingOn.some((p) => p.id === selectedPersonId)) return false;
+        } else {
+          const involved =
+            item.waitingOn.some((p) => p.id === selectedPersonId) ||
+            item.requestersWaiting.some((p) => p.id === selectedPersonId) ||
+            Boolean(item.externalWaitingOn?.some((ext) => ext.person?.id === selectedPersonId));
+          if (!involved) return false;
+        }
+      }
+
+      return true;
     });
 
-    return [...matches].sort((a, b) => {
-      if (a.pendingKind === 'completed' && b.pendingKind !== 'completed') return 1;
-      if (a.pendingKind !== 'completed' && b.pendingKind === 'completed') return -1;
+    return sortTrackedItems(matches);
+  }, [data, matchesCommonFilters, selectedPersonId, viewMode, sortTrackedItems]);
 
-      if (sortMode === 'recent_updated') {
-        return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-      }
-      if (sortMode === 'repo') {
-        const repoCmp = a.repoName.localeCompare(b.repoName);
-        if (repoCmp !== 0) return repoCmp;
-      }
-      return new Date(a.waitingSince).getTime() - new Date(b.waitingSince).getTime();
+  const externalDependentItemsForPerson = useMemo<TrackedItem[]>(() => {
+    if (!data || !selectedPersonId || viewMode !== 'action_by') return [];
+    const matches = data.items.filter((item) => {
+      if (item.pendingKind === 'completed') return false;
+      if (!matchesCommonFilters(item)) return false;
+      if (item.waitingOn.some((p) => p.id === selectedPersonId)) return false;
+      return Boolean(item.externalWaitingOn?.some((ext) => ext.person?.id === selectedPersonId));
     });
-  }, [
-    data,
-    showCompleted,
-    selectedRepoId,
-    selectedPersonId,
-    viewMode,
-    actionFilter,
-    searchQuery,
-    sortMode,
-  ]);
+    return sortTrackedItems(matches);
+  }, [data, selectedPersonId, viewMode, matchesCommonFilters, sortTrackedItems]);
 
   const visibleRepos = useMemo(() => {
     if (!data) return [];
@@ -790,7 +1001,7 @@ export default function App() {
                 { id: 'action_by', label: 'باید اقدام کنند' },
                 { id: 'waiting_for', label: 'منتظر دیگرانند' },
                 { id: 'repos', label: 'بر اساس ریپو' },
-                { id: 'table', label: 'جدول کامل' },
+                { id: 'table', label: 'جدول کامل ایشوها' },
               ] as const
             ).map((tab) => {
               const active = viewMode === tab.id;
@@ -1342,7 +1553,9 @@ export default function App() {
               )}
 
               {/* Active View Body */}
-              {filteredItems.length === 0 && viewMode !== 'repos' ? (
+              {filteredItems.length === 0 &&
+              externalDependentItemsForPerson.length === 0 &&
+              viewMode !== 'repos' ? (
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-16 px-6 text-center space-y-3">
                   <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
                   <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -1371,6 +1584,7 @@ export default function App() {
                 <PersonQueueView
                   items={filteredItems}
                   allPendingItems={data.items}
+                  externalDependentItems={externalDependentItemsForPerson}
                   onSelectItem={setSelectedItem}
                   onSelectItemById={(id) => {
                     const found = itemsById.get(id);

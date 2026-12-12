@@ -8,7 +8,9 @@ import {
   CircleAlert,
   Clock,
   GitPullRequest,
+  Link2,
   ListChecks,
+  Users,
   X,
 } from 'lucide-react';
 import type { TrackedItem } from '../types';
@@ -16,6 +18,7 @@ import {
   PENDING_KIND_META,
   formatPrerequisiteSource,
   formatRelativePersianTime,
+  formatRepoRef,
   isSafeExternalUrl,
 } from '../utils/formatters';
 import { PersonAvatar } from './PersonAvatar';
@@ -131,42 +134,136 @@ export function ItemDetailDrawer({
                 <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                   منتظر اقدام چه کسی؟ (مسئول گام بعدی)
                 </h3>
-                {item.waitingOn.length > 0 ? (
-                  <ul className="space-y-2.5">
-                    {item.waitingOn.map((person) => (
-                      <li key={person.id} className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <PersonAvatar person={person} size="sm" />
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                              {person.displayName}
-                            </div>
-                            {person.handle && (
-                              <div dir="ltr" className="font-mono text-xs text-slate-500">
-                                {person.handle}
+                {(() => {
+                  const directActions = (item.actions ?? []).filter(
+                    (act) =>
+                      act.actor !== null ||
+                      act.pendingKind === 'unassigned_review' ||
+                      act.pendingKind === 'unassigned_implementation',
+                  );
+
+                  if (directActions.length > 0) {
+                    return (
+                      <ul className="space-y-3">
+                        {directActions.map((act) => {
+                          const actMeta = PENDING_KIND_META[act.pendingKind];
+                          const sourceRef =
+                            act.sourceNumber != null
+                              ? formatRepoRef(
+                                  act.sourceRepoName,
+                                  item.repoName,
+                                  act.sourceNumber,
+                                  act.sourceKind === 'pull_request' ? 'pull_request' : 'issue',
+                                )
+                              : null;
+                          const showSourceRef =
+                            Boolean(sourceRef) &&
+                            (act.sourceKind === 'pull_request' ||
+                              act.sourceRepoName.toLowerCase() !== item.repoName.toLowerCase() ||
+                              act.sourceNumber !== item.number);
+
+                          return (
+                            <li key={act.id} className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                {act.actor ? (
+                                  <PersonAvatar person={act.actor} size="sm" />
+                                ) : (
+                                  <span className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400 border border-amber-200/80 dark:border-amber-900/60">
+                                    <Users className="w-3.5 h-3.5" />
+                                  </span>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                      {act.actor
+                                        ? act.actor.displayName
+                                        : act.pendingKind === 'unassigned_review'
+                                          ? 'Reviewer تعیین نشده'
+                                          : 'مسئول تعیین نشده'}
+                                    </span>
+                                    {showSourceRef && sourceRef && (
+                                      isSafeExternalUrl(act.sourceUrl) ? (
+                                        <a
+                                          href={act.sourceUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          dir="ltr"
+                                          className="font-mono text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                        >
+                                          {sourceRef}
+                                        </a>
+                                      ) : (
+                                        <span dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                          {sourceRef}
+                                        </span>
+                                      )
+                                    )}
+                                  </div>
+                                  {act.actor?.handle && (
+                                    <div dir="ltr" className="font-mono text-xs text-slate-500">
+                                      {act.actor.handle}
+                                    </div>
+                                  )}
+                                  {directActions.length > 1 && (
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-4">
+                                      {act.summary}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
-                            )}
-                          </div>
-                        </div>
-                        <span className={`text-xs font-medium ${PENDING_KIND_META[item.pendingKind].textClass}`}>
-                          {PENDING_KIND_META[item.pendingKind].shortLabel}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-sm text-slate-600 dark:text-slate-400">
-                    {item.pendingKind === 'unassigned_review'
-                      ? 'PR باز و آماده بررسی است ولی هنوز ریویوئری مشخص نشده است.'
-                      : item.pendingKind === 'blocked'
-                        ? 'این ایشو در وضعیت Blocked است و منتظر رفع مانع است.'
-                        : item.pendingKind === 'backlog'
-                          ? 'این ایشو در صف Backlog است و هنوز به فردی واگذار نشده است.'
-                          : item.pendingKind === 'completed'
-                            ? 'این مورد تکمیل شده است.'
-                            : 'هنوز شخصی برای پیاده‌سازی این ایشو Assign نشده است.'}
-                  </p>
-                )}
+                              <span className={`text-xs font-medium whitespace-nowrap shrink-0 ${actMeta.textClass}`}>
+                                {actMeta.shortLabel}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    );
+                  }
+
+                  if (item.waitingOn.length > 0) {
+                    return (
+                      <ul className="space-y-2.5">
+                        {item.waitingOn.map((person) => (
+                          <li key={person.id} className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <PersonAvatar person={person} size="sm" />
+                              <div className="min-w-0">
+                                <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                  {person.displayName}
+                                </div>
+                                {person.handle && (
+                                  <div dir="ltr" className="font-mono text-xs text-slate-500">
+                                    {person.handle}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <span className={`text-xs font-medium ${PENDING_KIND_META[item.pendingKind].textClass}`}>
+                              {PENDING_KIND_META[item.pendingKind].shortLabel}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    );
+                  }
+
+                  return (
+                    <p className="text-sm text-slate-600 dark:text-slate-400 leading-6">
+                      {item.pendingKind === 'waiting_on_external'
+                        ? 'این ایشو در حال حاضر اقدام مستقیم جداگانه‌ای ندارد و تکمیل آن منتظر اقدام دیگران روی ایشوها یا Pull Requestهای مرتبط دیگر است.'
+                        : item.pendingKind === 'unassigned_review'
+                          ? 'PR باز و آماده بررسی است ولی هنوز ریویوئری مشخص نشده است.'
+                          : item.pendingKind === 'blocked'
+                            ? 'این ایشو در وضعیت Blocked است و منتظر رفع مانع است.'
+                            : item.pendingKind === 'backlog'
+                              ? 'این ایشو در صف Backlog است و هنوز به فردی واگذار نشده است.'
+                              : item.pendingKind === 'completed'
+                                ? 'این مورد تکمیل شده است.'
+                                : 'هنوز شخصی برای پیاده‌سازی این ایشو Assign نشده است.'}
+                    </p>
+                  );
+                })()}
 
                 {item.requestedBy.length > 0 && (
                   <div
@@ -212,7 +309,7 @@ export function ItemDetailDrawer({
                             <span className="text-slate-400 dark:text-slate-500">
                               {' '}
                               ({m.source === 'pull_request' && m.prNumber
-                                ? `کامنت PR #${m.prNumber}`
+                                ? `کامنت ${formatRepoRef(m.prRepoName, item.repoName, m.prNumber, 'pull_request')}`
                                 : 'کامنت ایشو'}
                               )
                             </span>
@@ -226,6 +323,167 @@ export function ItemDetailDrawer({
                   </div>
                 )}
               </div>
+
+              {(item.externalWaitingOn ?? []).length > 0 && (
+                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="space-y-1">
+                    <h3 className="text-xs font-semibold text-indigo-700 dark:text-indigo-400 inline-flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>
+                        وابسته به اقدام در موارد دیگر ({item.externalWaitingOn!.length})
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
+                      تکمیل این مورد منتظر انجام پیش‌نیازها توسط افراد زیر در ایشوها یا Pull Requestهای دیگر است.
+                    </p>
+                  </div>
+
+                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                    {item.externalWaitingOn!.map((ext) => {
+                      const extMeta = PENDING_KIND_META[ext.pendingKind];
+                      const targetRef = formatRepoRef(
+                        ext.targetRepoName,
+                        item.repoName,
+                        ext.targetNumber,
+                        ext.targetKind,
+                      );
+                      const prRef =
+                        ext.prNumber && ext.targetKind !== 'pull_request'
+                          ? formatRepoRef(
+                              ext.prRepoName ?? ext.targetRepoName,
+                              item.repoName,
+                              ext.prNumber,
+                              'pull_request',
+                            )
+                          : null;
+
+                      return (
+                        <li key={ext.id} className="py-3 flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {ext.person ? (
+                              <PersonAvatar person={ext.person} size="sm" />
+                            ) : (
+                              <span className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400 border border-amber-200/80 dark:border-amber-900/60">
+                                <Users className="w-3.5 h-3.5" />
+                              </span>
+                            )}
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                                  {ext.person ? ext.person.displayName : 'بدون مسئول / Reviewer'}
+                                </span>
+                                <span className={`text-xs font-medium ${extMeta.textClass}`}>
+                                  {extMeta.shortLabel}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 flex-wrap text-xs text-slate-600 dark:text-slate-300">
+                                {targetRef && (
+                                  <span dir="ltr" className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                                    {targetRef}
+                                  </span>
+                                )}
+                                <span className="break-words">{ext.targetTitle}</span>
+                              </div>
+                              {prRef && (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                                  <GitPullRequest className="w-3 h-3 shrink-0" />
+                                  {isSafeExternalUrl(ext.prUrl) ? (
+                                    <a
+                                      href={ext.prUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      dir="ltr"
+                                      className="font-mono hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                    >
+                                      {prRef}
+                                    </a>
+                                  ) : (
+                                    <span dir="ltr" className="font-mono">
+                                      {prRef}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {ext.targetItemId && onSelectItemById && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectItemById(ext.targetItemId!)}
+                                className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                مشاهده تسک
+                              </button>
+                            )}
+                            {isSafeExternalUrl(ext.targetUrl) && (
+                              <a
+                                href={ext.targetUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                aria-label={`باز کردن ${ext.targetTitle} در گیتهاب`}
+                              >
+                                <ArrowUpLeft className="w-4 h-4" />
+                              </a>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {(item.blockingItems ?? []).length > 0 && (
+                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    ایشوهایی که منتظر این مورد هستند ({item.blockingItems!.length})
+                  </h3>
+                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                    {item.blockingItems!.map((dep) => {
+                      const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
+                      return (
+                        <li key={dep.id} className="py-2.5 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 min-w-0 text-xs">
+                            {depRef && (
+                              <span dir="ltr" className="font-mono font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                                {depRef}
+                              </span>
+                            )}
+                            <span className="text-slate-800 dark:text-slate-200 font-medium truncate">
+                              {dep.title}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {onSelectItemById && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectItemById(dep.id)}
+                                className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                مشاهده تسک
+                              </button>
+                            )}
+                            {isSafeExternalUrl(dep.url) && (
+                              <a
+                                href={dep.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                aria-label={`باز کردن ${dep.title} در گیتهاب`}
+                              >
+                                <ArrowUpLeft className="w-4 h-4" />
+                              </a>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
 
               {item.requestersWaiting.length > 0 && (
                 <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
@@ -353,6 +611,14 @@ export function ItemDetailDrawer({
                                       <span>{formatRelativePersianTime(prereq.notedAt)}</span>
                                     </>
                                   )}
+                                  {isOpen && prereq.waitingOn && prereq.waitingOn.length > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-indigo-700 dark:text-indigo-400 font-medium">
+                                        منتظر {prereq.waitingOn.map((p) => p.displayName).join('، ')}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -458,8 +724,8 @@ export function ItemDetailDrawer({
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
                                 <GitPullRequest className="w-4 h-4 text-slate-500 shrink-0" />
-                                <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums">
-                                  #{pr.number}
+                                <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                                  {formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request')}
                                 </span>
                                 <span className="truncate">{pr.title}</span>
                               </div>
