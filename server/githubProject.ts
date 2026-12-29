@@ -2259,7 +2259,9 @@ function classifyActiveItem(params: {
     ...draftPrs.map((pr) => pr.author),
   ]);
 
-  if (implementers.length > 0) {
+  // A draft alone does not move a backlog item into someone's active queue.
+  const isDeferredDraft = draftPrs.length > 0 && isBacklogStatus(projectStatus);
+  if (implementers.length > 0 && !isDeferredDraft) {
     const implNames = implementers.map((i) => i.displayName).join('، ');
     const draftNote =
       draftPrs.length > 0
@@ -2308,8 +2310,8 @@ function classifyActiveItem(params: {
       waitingOn: [],
       requestersWaiting: dedupePeople([issueAuthor]),
       requestedBy: [],
-      waitingSummary: `در صف ${projectStatus} · هنوز به فردی واگذار نشده`,
-      requesterContext: `ایشو در صف ${projectStatus} منتظر واگذاری به مسئول پیاده‌سازی است`,
+      waitingSummary: `در صف ${projectStatus} · فعلاً اقدامی لازم نیست`,
+      requesterContext: `ایشو در صف ${projectStatus} است و اقدام فعالی برای آن ثبت نشده`,
       activeMentions: [],
       actions: [],
       waitingSince: fallbackUpdatedAt,
