@@ -269,4 +269,39 @@ Not blocked by #77.
       [],
     );
   });
+
+  it('extracts explicitly repository-qualified Persian natural-language references without treating stopwords as repos', () => {
+    const sentence = 'پس از تأیید و ادغام، Dashboard شامل #91 لازم است.';
+    const prereqs = extractPrerequisitesFromText({
+      text: sentence,
+      source: 'issue_comment',
+      fromCodeReview: false,
+    });
+
+    assert.equal(prereqs.length, 1);
+    assert.equal(prereqs[0].ref?.number, 91);
+    assert.equal(prereqs[0].ref?.repoName, 'Dashboard');
+    assert.equal(prereqs[0].ref?.repoQualifierKind, 'explicit');
+    assert.equal(prereqs[0].ref?.kind, 'any');
+
+    // Additional natural-language forms & chained numbers
+    const multiRefs = extractGitHubRefs(
+      'در ریپو matrica-dashboard (#91) و Dashboard شامل PR #92 و #93',
+    );
+    assert.deepEqual(
+      multiRefs.map((r) => `${r.repoName}:${r.kind}:${r.number}`),
+      [
+        'matrica-dashboard:any:91',
+        'Dashboard:pull_request:92',
+        'Dashboard:pull_request:93',
+      ],
+    );
+
+    // Ordinary English stopwords before #N must NOT be captured as repository names
+    const plainRefs = extractGitHubRefs('Depends on #13, closes #55, see #101, PR #83');
+    assert.deepEqual(
+      plainRefs.map((r) => `${r.repoName || ''}:${r.kind}:${r.number}`).sort(),
+      [':any:101', ':any:13', ':any:55', ':pull_request:83'],
+    );
+  });
 });

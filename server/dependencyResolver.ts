@@ -114,21 +114,107 @@ export function computePrerequisiteCounts(
   };
 }
 
-export function resolveRepoMetaForRef(
+export interface RepoMetaResolutionResult {
+  status: 'resolved' | 'ambiguous' | 'unknown_repo';
+  meta: RepoMeta | null;
+}
+
+function collectDistinctKnownRepos(ctx: RepoLookupContext): RepoMeta[] {
+  const byKey = new Map<string, RepoMeta>();
+  const add = (meta: RepoMeta) => {
+    if (!meta || meta.id === 'repo:draft' || !meta.name) return;
+    const key =
+      meta.id ||
+      (meta.nameWithOwner ? meta.nameWithOwner.toLowerCase() : meta.name.toLowerCase());
+    if (!byKey.has(key)) {
+      byKey.set(key, meta);
+    }
+  };
+  for (const meta of ctx.repoMetaById.values()) add(meta);
+  for (const meta of ctx.repoMetaByFullName.values()) add(meta);
+  for (const meta of ctx.repoMetaByName.values()) add(meta);
+  return Array.from(byKey.values());
+}
+
+/**
+ * Matches a short natural-language repository qualifier (e.g. "Dashboard", "infra")
+ * against known project repositories by stripping shared org/project prefixes
+ * (e.g. "matrica-dashboard" -> "dashboard"). Only returns a match when unique
+ * within the owner scope; returns 'ambiguous' if multiple repos match.
+ */
+function resolveRepoAliasFromKnownRepos(
+  rawQualifier: string,
+  defaultRepoId: string,
+  ctx: RepoLookupContext,
+): RepoMetaResolutionResult {
+  const lower = rawQualifier.trim().toLowerCase();
+  if (!lower) return { status: 'unknown_repo', meta: null };
+
+  const knownRepos = collectDistinctKnownRepos(ctx);
+  if (knownRepos.length === 0) {
+    return { status: 'unknown_repo', meta: null };
+  }
+
+  const matches: RepoMeta[] = [];
+  for (const meta of knownRepos) {
+    const repoLower = meta.name.toLowerCase();
+    if (repoLower === lower) {
+      matches.push(meta);
+      continue;
+    }
+    // Check clean prefix-stripped remainder (e.g. "matrica-dashboard" -> "dashboard")
+    const afterFirstPrefix = repoLower.replace(/^[a-z0-9]+[-_]/, '');
+    if (
+      afterFirstPrefix !== repoLower &&
+      (afterFirstPrefix === lower ||
+        repoLower.endsWith(`-${lower}`) ||
+        repoLower.endsWith(`_${lower}`))
+    ) {
+      matches.push(meta);
+    }
+  }
+
+  if (matches.length === 0) {
+    return { status: 'unknown_repo', meta: null };
+  }
+  if (matches.length === 1) {
+    return { status: 'resolved', meta: matches[0] };
+  }
+
+  // Multiple repos match: only disambiguate if they belong to different owners
+  // and exactly one matches the default repository's owner.
+  const defaultMeta = ctx.repoMetaById.get(defaultRepoId);
+  if (defaultMeta?.owner) {
+    const defaultOwnerLower = defaultMeta.owner.toLowerCase();
+    const sameOwnerMatches = matches.filter(
+      (m) => m.owner && m.owner.toLowerCase() === defaultOwnerLower,
+    );
+    if (sameOwnerMatches.length === 1) {
+      return { status: 'resolved', meta: sameOwnerMatches[0] };
+    }
+  }
+
+  return { status: 'ambiguous', meta: null };
+}
+
+export function resolveRepoMetaWithStatus(
   ref: ParsedGitHubRef,
   defaultRepoId: string,
   ctx: RepoLookupContext,
   fallbackContextRepo?: { owner?: string | null; name?: string | null } | null,
-): RepoMeta | null {
+): RepoMetaResolutionResult {
   if (ref.owner && ref.repoName) {
     const fullKey = `${ref.owner}/${ref.repoName}`.toLowerCase();
     const known = ctx.repoMetaByFullName.get(fullKey);
-    if (known) return known;
+    if (known) return { status: 'resolved', meta: known };
     return {
-      id: '',
-      name: ref.repoName,
-      nameWithOwner: `${ref.owner}/${ref.repoName}`,
-      owner: ref.owner,
+      status: 'resolved',
+      meta: {
+        id: '',
+        name: ref.repoName,
+        nameWithOwner: `${ref.owner}/${ref.repoName}`,
+        owner: ref.owner,
+      },
     };
   }
 
@@ -141,29 +227,43 @@ export function resolveRepoMetaForRef(
         const sameOwner = ctx.repoMetaByFullName.get(
           `${defaultMeta.owner.toLowerCase()}/${lower}`,
         );
-        if (sameOwner) return sameOwner;
+        if (sameOwner) return { status: 'resolved', meta: sameOwner };
       }
-      return null;
+      return { status: 'ambiguous', meta: null };
     }
-    return ctx.repoMetaByName.get(lower) || null;
+    const exact = ctx.repoMetaByName.get(lower);
+    if (exact) return { status: 'resolved', meta: exact };
+
+    // Resolve unambiguous short repository aliases (e.g. "Dashboard" -> "matrica-dashboard")
+    return resolveRepoAliasFromKnownRepos(ref.repoName, defaultRepoId, ctx);
   }
 
   const byDefaultId = ctx.repoMetaById.get(defaultRepoId);
-  if (byDefaultId) return byDefaultId;
+  if (byDefaultId) return { status: 'resolved', meta: byDefaultId };
 
   if (fallbackContextRepo?.owner && fallbackContextRepo?.name) {
     const fullKey = `${fallbackContextRepo.owner}/${fallbackContextRepo.name}`.toLowerCase();
-    return (
-      ctx.repoMetaByFullName.get(fullKey) || {
+    return {
+      status: 'resolved',
+      meta: ctx.repoMetaByFullName.get(fullKey) || {
         id: '',
         name: fallbackContextRepo.name,
         nameWithOwner: `${fallbackContextRepo.owner}/${fallbackContextRepo.name}`,
         owner: fallbackContextRepo.owner,
-      }
-    );
+      },
+    };
   }
 
-  return null;
+  return { status: 'unknown_repo', meta: null };
+}
+
+export function resolveRepoMetaForRef(
+  ref: ParsedGitHubRef,
+  defaultRepoId: string,
+  ctx: RepoLookupContext,
+  fallbackContextRepo?: { owner?: string | null; name?: string | null } | null,
+): RepoMeta | null {
+  return resolveRepoMetaWithStatus(ref, defaultRepoId, ctx, fallbackContextRepo).meta;
 }
 
 function isResourceTypeCompatible(
@@ -371,27 +471,94 @@ export function resolvePrerequisitesForItem(
           ? { owner: raw.contextRepoOwner ?? null, name: raw.contextRepoName ?? null }
           : null;
 
-      const repoMeta = resolveRepoMetaForRef(
+      const repoResolution = resolveRepoMetaWithStatus(
         raw.ref,
         effectiveDefaultRepoId,
         ctx,
         fallbackContextRepo,
       );
+      let repoMeta = repoResolution.meta;
+      let effectiveRef: ParsedGitHubRef = raw.ref;
 
-      // Ignore unresolvable cross-repo shorthand like "step#12" where no owner/URL was provided and repo is unknown
-      if (!repoMeta && raw.ref.repoName && !raw.ref.owner) continue;
+      if (!repoMeta && raw.ref.repoName && !raw.ref.owner) {
+        // Adjacent bare word before `#N` (e.g. "OAuth #23") that does NOT match any repo
+        // may still refer to a confirmed local item/PR if and only if it exists locally.
+        if (
+          raw.ref.repoQualifierKind === 'adjacent' &&
+          repoResolution.status === 'unknown_repo'
+        ) {
+          const localCandidateRef: ParsedGitHubRef = {
+            kind: raw.ref.kind,
+            number: raw.ref.number,
+            owner: null,
+            repoName: null,
+            rawUrl: raw.ref.rawUrl,
+          };
+          const localTracked = findTrackedItemForRef(
+            localCandidateRef,
+            effectiveDefaultRepoId,
+            ctx,
+            fallbackContextRepo,
+          );
+          const localPrId = !localTracked
+            ? findPrIdForRef(localCandidateRef, effectiveDefaultRepoId, ctx, fallbackContextRepo)
+            : null;
+          if (localTracked || localPrId) {
+            effectiveRef = localCandidateRef;
+            repoMeta = resolveRepoMetaForRef(
+              localCandidateRef,
+              effectiveDefaultRepoId,
+              ctx,
+              fallbackContextRepo,
+            );
+          }
+        }
 
-      const targetRepoName = repoMeta?.name || raw.ref.repoName || item.repoName;
+        if (!repoMeta) {
+          // If an explicit natural-language repo qualifier is ambiguous or unresolved
+          // (e.g. "Dashboard شامل #91" when multiple dashboard repos exist or repo is missing),
+          // NEVER fall back to the local repository or fabricate a local GitHub URL.
+          // Preserve visibility as an unknown-status prerequisite with no misleading link.
+          if (raw.ref.repoQualifierKind) {
+            const qualifierLabel =
+              raw.textLabel || `${raw.ref.repoName} #${raw.ref.number}`;
+            const unresolvedKey = `unresolved:${raw.ref.repoName.toLowerCase()}#${raw.ref.number}`;
+            if (!deduped.has(unresolvedKey)) {
+              deduped.set(unresolvedKey, {
+                id: `${item.id}:${unresolvedKey}`,
+                label: qualifierLabel,
+                refType: 'text',
+                refNumber: null,
+                refOwner: null,
+                refRepoName: null,
+                refUrl: null,
+                canonicalKey: null,
+                linkedItemId: null,
+                status: 'unknown',
+                source: raw.source,
+                fromCodeReview: raw.fromCodeReview,
+                notedBy: raw.notedBy,
+                notedAt: raw.notedAt,
+                sourcePrNumber: raw.sourcePrNumber,
+              });
+            }
+          }
+          // Ignore unresolvable strict cross-repo shorthand like "step#12"
+          continue;
+        }
+      }
+
+      const targetRepoName = repoMeta?.name || effectiveRef.repoName || item.repoName;
       const targetOwner =
         repoMeta?.owner ||
-        raw.ref.owner ||
+        effectiveRef.owner ||
         (targetRepoName.toLowerCase() === item.repoName.toLowerCase() ? item.repoOwner || null : null);
 
       // Skip self-reference to this item (respecting canonical owner + repo + number)
       if (
         item.number !== null &&
         isSameCanonicalTarget(
-          { owner: targetOwner, repo: targetRepoName, number: raw.ref.number },
+          { owner: targetOwner, repo: targetRepoName, number: effectiveRef.number },
           { owner: item.repoOwner || null, repo: item.repoName, number: item.number },
         )
       ) {
@@ -402,7 +569,7 @@ export function resolvePrerequisitesForItem(
       if (
         linkedPrIdentities.some((lp) =>
           isSameCanonicalTarget(
-            { owner: targetOwner, repo: targetRepoName, number: raw.ref!.number },
+            { owner: targetOwner, repo: targetRepoName, number: effectiveRef.number },
             lp,
           ),
         )
@@ -411,20 +578,20 @@ export function resolvePrerequisitesForItem(
       }
 
       const matchedTracked = findTrackedItemForRef(
-        raw.ref,
+        effectiveRef,
         effectiveDefaultRepoId,
         ctx,
         fallbackContextRepo,
       );
       const matchedPrId = !matchedTracked
-        ? findPrIdForRef(raw.ref, effectiveDefaultRepoId, ctx, fallbackContextRepo)
+        ? findPrIdForRef(effectiveRef, effectiveDefaultRepoId, ctx, fallbackContextRepo)
         : null;
       const matchedPr = matchedPrId ? ctx.fullPrById.get(matchedPrId) || null : null;
       const matchedPrOwner = matchedPr ? ctx.owningTrackedItemByPrId.get(matchedPr.id) || null : null;
 
       const extKey =
         targetOwner && targetRepoName
-          ? `${targetOwner.toLowerCase()}/${targetRepoName.toLowerCase()}#${raw.ref.number}`
+          ? `${targetOwner.toLowerCase()}/${targetRepoName.toLowerCase()}#${effectiveRef.number}`
           : null;
       const matchedExternal =
         !matchedTracked && !matchedPr && extKey
@@ -432,14 +599,14 @@ export function resolvePrerequisitesForItem(
           : null;
 
       let refType: 'issue' | 'pull_request' =
-        raw.ref.kind === 'pull_request' ? 'pull_request' : 'issue';
-      let canonicalResourceType: GitHubResourceType = normalizeResourceType(raw.ref.kind);
+        effectiveRef.kind === 'pull_request' ? 'pull_request' : 'issue';
+      let canonicalResourceType: GitHubResourceType = normalizeResourceType(effectiveRef.kind);
       let resolvedOwner = targetOwner;
       let resolvedRepoName = targetRepoName;
       let label =
         raw.textLabel ||
-        `${refType === 'pull_request' ? 'PR ' : ''}#${raw.ref.number}`;
-      let refUrl = sanitizeHttpsUrl(raw.ref.rawUrl);
+        `${refType === 'pull_request' ? 'PR ' : ''}#${effectiveRef.number}`;
+      let refUrl = sanitizeHttpsUrl(effectiveRef.rawUrl);
       let status: TaskPrerequisite['status'] = raw.statusHint;
       let linkedItemId: string | null = null;
 
@@ -482,7 +649,7 @@ export function resolvePrerequisitesForItem(
             owner: resolvedOwner,
             repo: resolvedRepoName,
             resourceType: refType,
-            number: raw.ref.number,
+            number: effectiveRef.number,
           }),
         );
       }

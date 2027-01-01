@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, ArrowUpLeft, Clock, GitPullRequest } from 'lucide-react';
-import type { PendingKind, TrackedItem } from '../types';
+import type { DownstreamImpactSummary, PendingKind, TrackedItem } from '../types';
 import {
   PENDING_KIND_META,
   formatRelativePersianTime,
@@ -30,6 +30,8 @@ interface IssueCardRowProps {
   metadataRow?: ReactNode;
   endAccessory?: ReactNode;
   density: DensityMode;
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpact?: DownstreamImpactSummary | null;
   highlightPersonId?: string | null;
   shortRepoNames?: Map<string, string>;
   hideRepoInMeta?: boolean;
@@ -91,6 +93,8 @@ export function IssueCardRow({
   metadataRow,
   endAccessory,
   density,
+  itemsById,
+  downstreamImpact,
   highlightPersonId,
   shortRepoNames,
   hideRepoInMeta = false,
@@ -125,108 +129,100 @@ export function IssueCardRow({
         onClick={handleArticleClick}
         className={`group px-4 sm:px-5 ${
           isCompact ? 'py-2' : 'py-3'
-        } flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 transition-colors duration-150 cursor-pointer hover:bg-[var(--surface-hover)]/65 ${
+        } flex flex-col gap-1 transition-colors duration-150 cursor-pointer hover:bg-[var(--surface-hover)]/65 ${
           isCritical ? 'bg-[var(--sem-coral-bg)]/35' : ''
         }`}
       >
-        {/* Main Reading Column */}
-        <div className="min-w-0 flex-1 space-y-1">
-          {/* Primary Row: Urgent marker (only P0) + Issue Title + Required Action */}
-          <div className="flex items-start sm:items-baseline justify-between sm:justify-start gap-2 flex-wrap">
-            <div className="flex items-baseline gap-2 flex-wrap min-w-0">
-              {priority === 'P0' && (
+        {/* Top Band: Title & Essential Metadata + End Actions & Timing */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+          {/* Main Reading Column */}
+          <div className="min-w-0 flex-1 space-y-1">
+            {/* Primary Row: Urgent marker (only P0) + Issue Title + Required Action */}
+            <div className="flex items-start sm:items-baseline justify-between sm:justify-start gap-2 flex-wrap">
+              <div className="flex items-baseline gap-2 flex-wrap min-w-0">
+                {priority === 'P0' && (
+                  <bdi
+                    dir="ltr"
+                    className="inline-flex items-center px-1.5 py-[2.5px] rounded-[5px] text-[10px] font-mono font-bold leading-none shrink-0 sem-coral-solid translate-y-[-1px]"
+                  >
+                    P0
+                  </bdi>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onSelectItem(item)}
+                  className={`text-start ${
+                    isCompact ? 'text-[13.5px]' : 'text-[14.5px]'
+                  } font-[550] leading-[1.55] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150 break-words focus-visible:outline-none focus-visible:underline cursor-pointer`}
+                >
+                  {item.title}
+                </button>
+
+                <span
+                  className={`inline-flex items-center px-1.5 py-[1.5px] rounded-[5px] text-[11px] font-medium leading-4 whitespace-nowrap shrink-0 ${meta.badgeClass}`}
+                  title={meta.description}
+                >
+                  {meta.shortLabel}
+                  {extraShortLabels.length > 0 ? ` + ${extraShortLabels.join('، ')}` : ''}
+                </span>
+              </div>
+            </div>
+
+            {/* Secondary Row: Quiet unboxed metadata separated by typographic dots */}
+            <div className="flex items-center gap-x-2 gap-y-0.5 flex-wrap text-[12px] text-[var(--text-muted)] leading-5">
+              {(!hideRepoInMeta || refText) && (
                 <bdi
                   dir="ltr"
-                  className="inline-flex items-center px-1.5 py-[2.5px] rounded-[5px] text-[10px] font-mono font-bold leading-none shrink-0 sem-coral-solid translate-y-[-1px]"
+                  title={item.repoName}
+                  className="font-mono text-[11.5px] text-[var(--text-secondary)] tabular-nums shrink-0"
                 >
-                  P0
+                  {!hideRepoInMeta ? displayRepo : ''}
+                  {!hideRepoInMeta && refText ? ' ' : ''}
+                  {refText}
                 </bdi>
               )}
 
-              <button
-                type="button"
-                onClick={() => onSelectItem(item)}
-                className={`text-start ${
-                  isCompact ? 'text-[13.5px]' : 'text-[14.5px]'
-                } font-[550] leading-[1.55] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150 break-words focus-visible:outline-none focus-visible:underline cursor-pointer`}
-              >
-                {item.title}
-              </button>
-
-              <span
-                className={`inline-flex items-center px-1.5 py-[1.5px] rounded-[5px] text-[11px] font-medium leading-4 whitespace-nowrap shrink-0 ${meta.badgeClass}`}
-                title={meta.description}
-              >
-                {meta.shortLabel}
-                {extraShortLabels.length > 0 ? ` + ${extraShortLabels.join('، ')}` : ''}
-              </span>
-            </div>
-          </div>
-
-          {/* Secondary Row: Quiet unboxed metadata separated by typographic dots */}
-          <div className="flex items-center gap-x-2 gap-y-0.5 flex-wrap text-[12px] text-[var(--text-muted)] leading-5">
-            {(!hideRepoInMeta || refText) && (
-              <bdi
-                dir="ltr"
-                title={item.repoName}
-                className="font-mono text-[11.5px] text-[var(--text-secondary)] tabular-nums shrink-0"
-              >
-                {!hideRepoInMeta ? displayRepo : ''}
-                {!hideRepoInMeta && refText ? ' ' : ''}
-                {refText}
-              </bdi>
-            )}
-
-            {priority && priority !== 'P0' && (
-              <>
-                <span aria-hidden="true" className="text-[var(--text-faint)]">
-                  ·
-                </span>
-                <bdi
-                  dir="ltr"
-                  className={`font-mono text-[11px] font-semibold ${
-                    priority === 'P1' ? 'sem-text-amber' : 'text-[var(--text-muted)]'
-                  }`}
-                >
-                  {priority}
-                </bdi>
-              </>
-            )}
-
-            {isBug && (
-              <>
-                <span aria-hidden="true" className="text-[var(--text-faint)]">
-                  ·
-                </span>
-                <span className="text-[11.5px] font-medium sem-text-coral">باگ</span>
-              </>
-            )}
-
-            {metadataRow && (
-              <>
-                {(!hideRepoInMeta || refText || (priority && priority !== 'P0') || isBug) && (
+              {priority && priority !== 'P0' && (
+                <>
                   <span aria-hidden="true" className="text-[var(--text-faint)]">
                     ·
                   </span>
-                )}
-                {metadataRow}
-              </>
-            )}
+                  <bdi
+                    dir="ltr"
+                    className={`font-mono text-[11px] font-semibold ${
+                      priority === 'P1' ? 'sem-text-amber' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {priority}
+                  </bdi>
+                </>
+              )}
+
+              {isBug && (
+                <>
+                  <span aria-hidden="true" className="text-[var(--text-faint)]">
+                    ·
+                  </span>
+                  <span className="text-[11.5px] font-medium sem-text-coral">باگ</span>
+                </>
+              )}
+
+              {metadataRow && (
+                <>
+                  {(!hideRepoInMeta || refText || (priority && priority !== 'P0') || isBug) && (
+                    <span aria-hidden="true" className="text-[var(--text-faint)]">
+                      ·
+                    </span>
+                  )}
+                  {metadataRow}
+                </>
+              )}
+            </div>
           </div>
 
-          {/* Supporting Row: Progressive disclosure dependencies strip */}
-          {!isCompact && (
-            <IssueDependenciesStrip
-              item={item}
-              highlightPersonId={highlightPersonId}
-              shortRepoNames={shortRepoNames}
-              onSelectItemById={onSelectItemById}
-            />
-          )}
-        </div>
-
-        {/* Aligned End Action & Timing Cluster */}
-        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+          {/* Aligned End Action & Timing Cluster */}
+          <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
           <div className="flex items-center gap-2.5 flex-wrap">
             {endAccessory}
 
@@ -295,7 +291,19 @@ export function IssueCardRow({
               </a>
             )}
           </div>
+          </div>
         </div>
+
+        {/* Supporting Row: Prerequisite summary & progressive disclosure (also accessible in compact mode) */}
+        <IssueDependenciesStrip
+          item={item}
+          density={density}
+          itemsById={itemsById}
+          downstreamImpact={downstreamImpact}
+          highlightPersonId={highlightPersonId}
+          shortRepoNames={shortRepoNames}
+          onSelectItemById={onSelectItemById}
+        />
       </article>
     </li>
   );

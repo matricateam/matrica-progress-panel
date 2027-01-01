@@ -1,5 +1,5 @@
 import { CheckCircle2, ChevronDown } from 'lucide-react';
-import type { PersonInfo, TrackedItem } from '../types';
+import type { DownstreamImpactSummary, PersonInfo, TrackedItem } from '../types';
 import { formatRepoRef } from '../utils/formatters';
 import type { DensityMode } from '../utils/itemMeta';
 import { IssueCardRow, type PrChipLink } from './IssueCardRow';
@@ -7,6 +7,8 @@ import { PersonAvatar } from './PersonAvatar';
 
 interface WaitingForViewProps {
   items: TrackedItem[];
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpactByItemId?: ReadonlyMap<string, DownstreamImpactSummary>;
   shortRepoNames: Map<string, string>;
   density: DensityMode;
   currentMeId: string | null;
@@ -68,6 +70,8 @@ function WaitingItemRow({
   item,
   person,
   isCurrentMe,
+  itemsById,
+  downstreamImpact,
   shortRepoNames,
   density,
   onSelectItem,
@@ -76,6 +80,8 @@ function WaitingItemRow({
   item: TrackedItem;
   person: PersonInfo;
   isCurrentMe: boolean;
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpact?: DownstreamImpactSummary | null;
   shortRepoNames: Map<string, string>;
   density: DensityMode;
   onSelectItem: (item: TrackedItem) => void;
@@ -138,6 +144,8 @@ function WaitingItemRow({
       prLinks={prLinks}
       shortRepoNames={shortRepoNames}
       density={density}
+      itemsById={itemsById}
+      downstreamImpact={downstreamImpact}
       endAccessory={endAccessory}
       onSelectItem={onSelectItem}
       onSelectItemById={onSelectItemById}
@@ -165,6 +173,8 @@ function WaitingItemRow({
 
 export function WaitingForView({
   items,
+  itemsById,
+  downstreamImpactByItemId,
   shortRepoNames,
   density,
   currentMeId,
@@ -347,6 +357,8 @@ export function WaitingForView({
                           item={item}
                           person={group.person}
                           isCurrentMe={isMe}
+                          itemsById={itemsById}
+                          downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                           shortRepoNames={shortRepoNames}
                           density={density}
                           onSelectItem={onSelectItem}
@@ -377,6 +389,8 @@ export function WaitingForView({
                           item={item}
                           person={group.person}
                           isCurrentMe={isMe}
+                          itemsById={itemsById}
+                          downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                           shortRepoNames={shortRepoNames}
                           density={density}
                           onSelectItem={onSelectItem}

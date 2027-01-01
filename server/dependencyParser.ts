@@ -13,6 +13,13 @@ export interface ParsedGitHubRef {
   owner: string | null;
   repoName: string | null;
   rawUrl: string | null;
+  /**
+   * Present when `repoName` was extracted from a natural-language repository qualifier
+   * near `#N` (e.g. "Dashboard شامل #91", "در ریپو dashboard #91", "Dashboard PR #91").
+   * - 'explicit': paired with an explicit repo/inclusion connector or hyphenated repo name
+   * - 'adjacent': bare identifier immediately preceding `#N`
+   */
+  repoQualifierKind?: 'explicit' | 'adjacent';
 }
 
 export interface ExtractedRawPrerequisite {
@@ -257,6 +264,14 @@ function isCompatibleKind(
 }
 
 function mergeParsedRef(existing: ParsedGitHubRef, incoming: ParsedGitHubRef): ParsedGitHubRef {
+  const mergedRepoName = existing.repoName || incoming.repoName;
+  const mergedQualifierKind =
+    existing.repoName && !existing.repoQualifierKind
+      ? undefined
+      : incoming.repoName && !incoming.repoQualifierKind
+        ? undefined
+        : existing.repoQualifierKind || incoming.repoQualifierKind;
+
   return {
     kind:
       existing.kind !== 'any'
@@ -266,8 +281,9 @@ function mergeParsedRef(existing: ParsedGitHubRef, incoming: ParsedGitHubRef): P
           : 'any',
     number: existing.number,
     owner: existing.owner || incoming.owner,
-    repoName: existing.repoName || incoming.repoName,
+    repoName: mergedRepoName,
     rawUrl: existing.rawUrl || incoming.rawUrl,
+    ...(mergedQualifierKind ? { repoQualifierKind: mergedQualifierKind } : {}),
   };
 }
 
@@ -312,6 +328,35 @@ function dedupeRefs(refs: ParsedGitHubRef[]): ParsedGitHubRef[] {
 
   return out;
 }
+
+const NON_REPO_QUALIFIER_WORDS = new Set([
+  'a', 'an', 'the', 'in', 'on', 'of', 'to', 'for', 'by', 'at', 'as', 'is', 'are', 'was', 'were',
+  'be', 'been', 'or', 'and', 'not', 'no', 'nor', 'from', 'with', 'into', 'onto', 'after', 'before',
+  'until', 'while', 'when', 'once', 'then', 'also', 'only', 'just', 'about', 'over', 'under',
+  'per', 'via', 'without', 'never', 'longer', 'yes', 'ok', 'this', 'that', 'these', 'those',
+  'it', 'its', 'we', 'our', 'they', 'their', 'here', 'there', 'above', 'below', 'both', 'all',
+  'any', 'each', 'every', 'some', 'more', 'most', 'other', 'another', 'same', 'new', 'old',
+  'first', 'second', 'third', 'next', 'prev', 'previous', 'current',
+  'see', 'ref', 'refs', 'reference', 'references', 'note', 'notes', 'context', 'check', 'checked',
+  'merge', 'merged', 'merging', 'close', 'closes', 'closed', 'fix', 'fixes', 'fixed',
+  'resolve', 'resolves', 'resolved', 'implement', 'implements', 'implemented',
+  'address', 'addresses', 'addressed', 'complete', 'completes', 'completed', 'finish', 'finished',
+  'block', 'blocks', 'blocked', 'blocking', 'unblock', 'unblocks', 'blocker', 'blockers',
+  'depend', 'depends', 'dependent', 'dependency', 'dependencies',
+  'require', 'requires', 'required', 'need', 'needs', 'needed', 'wait', 'waits', 'waiting',
+  'must', 'should', 'prereq', 'prereqs', 'prerequisite', 'prerequisites',
+  'related', 'relates', 'similar', 'duplicate', 'replace', 'replaces', 'instead',
+  'supersede', 'supersedes', 'follow', 'followup', 'unlike', 'compared',
+  'part', 'parts', 'sub', 'subtask', 'child', 'parent', 'epic', 'milestone', 'tracked', 'tracking',
+  'pr', 'prs', 'pull', 'pullrequest', 'pullrequests', 'issue', 'issues', 'task', 'tasks',
+  'ticket', 'tickets', 'card', 'cards', 'item', 'items', 'bug', 'bugs', 'feature', 'features',
+  'gh', 'github', 'commit', 'commits', 'branch', 'branches', 'review', 'reviews', 'reviewed',
+  'comment', 'comments', 'mention', 'mentions', 'mentioned', 'approve', 'approved', 'approval',
+  'step', 'steps', 'phase', 'phases', 'stage', 'stages', 'section', 'sections',
+  'version', 'ver', 'release', 'sprint', 'week', 'day', 'repo', 'repository', 'project', 'board',
+  'including', 'include', 'includes', 'contains', 'containing', 'number', 'num', 'id',
+  'link', 'linked', 'links', 'draft', 'open', 'opened', 'pending', 'ready', 'todo', 'wip', 'done',
+]);
 
 export function extractGitHubRefs(text: string): ParsedGitHubRef[] {
   if (!text) return [];
@@ -483,6 +528,88 @@ export function extractGitHubRefs(text: string): ParsedGitHubRef[] {
         repoName,
         rawUrl: null,
       });
+      return ' ';
+    },
+  );
+
+  // 5b. Natural-language repository-qualified references:
+  // Examples:
+  // - "پس از تأیید و ادغام، Dashboard شامل #91 لازم است."
+  // - "در ریپو matrica-dashboard #91" / "ریپوی Dashboard شماره #91"
+  // - "Dashboard PR #91" / "matrica-dashboard pull request #91"
+  // - "Dashboard (#91)" / "Dashboard: #91" / "Dashboard - #91" / "Dashboard شامل #91 و #92"
+  working = working.replace(
+    /(?<![a-zA-Z0-9_./:-])(?:(ریپوی|ریپو|ریپازیتوری|مخزن|repository|repo)\s+)?([a-zA-Z][a-zA-Z0-9_.-]{1,60})(?:(\s+(?:شامل|شماره|بخش|مورد|موارد|با)\s*|\s*[:：\-–—(]\s*)|\s+)(?:(pull\s*requests?|prs?|پول[\s‌]?ریکو[ئی]ست|پی[\s‌]?آر)|(issues?|tasks?|tickets?|cards?|تسک|ایشو|کارت))?\s*(?:شماره\s*)?(#)?(\d{1,6})(?![a-zA-Z0-9_])((?:\s*(?:و|,|،|&|and)\s*(?:(?:pull\s*requests?|prs?|پول[\s‌]?ریکو[ئی]ست|پی[\s‌]?آر|issues?|tasks?|tickets?|cards?|تسک|ایشو|کارت)\s*)?#\d{1,6}(?![a-zA-Z0-9_]))*)/gi,
+    (
+      fullMatch,
+      leadingRepoKeyword: string | undefined,
+      candidateRepo: string,
+      explicitConnector: string | undefined,
+      prKindToken: string | undefined,
+      issueKindToken: string | undefined,
+      hashSign: string | undefined,
+      numStr: string,
+      chainedRefs: string | undefined,
+    ) => {
+      const lowerRepo = candidateRepo.toLowerCase();
+      if (NON_REPO_QUALIFIER_WORDS.has(lowerRepo)) {
+        return fullMatch;
+      }
+
+      const hasExplicitKind = Boolean(prKindToken || issueKindToken);
+      const hasExplicitNumberCue = Boolean(
+        hashSign === '#' ||
+          hasExplicitKind ||
+          (leadingRepoKeyword && explicitConnector && /شماره/.test(explicitConnector)),
+      );
+      if (!hasExplicitNumberCue) {
+        return fullMatch;
+      }
+
+      const kind: ParsedGitHubRef['kind'] = prKindToken
+        ? 'pull_request'
+        : issueKindToken
+          ? 'issue'
+          : 'any';
+      const repoQualifierKind: 'explicit' | 'adjacent' =
+        leadingRepoKeyword ||
+        explicitConnector ||
+        hasExplicitKind ||
+        candidateRepo.includes('-') ||
+        candidateRepo.includes('_')
+          ? 'explicit'
+          : 'adjacent';
+
+      pushRef({
+        kind,
+        number: Number(numStr),
+        owner: null,
+        repoName: candidateRepo,
+        rawUrl: null,
+        repoQualifierKind,
+      });
+
+      if (chainedRefs) {
+        const chainedRegex =
+          /(?:(pull\s*requests?|prs?|پول[\s‌]?ریکو[ئی]ست|پی[\s‌]?آر)|(issues?|tasks?|tickets?|cards?|تسک|ایشو|کارت))?\s*#(\d{1,6})/gi;
+        let chainMatch: RegExpExecArray | null;
+        while ((chainMatch = chainedRegex.exec(chainedRefs)) !== null) {
+          const chainKind: ParsedGitHubRef['kind'] = chainMatch[1]
+            ? 'pull_request'
+            : chainMatch[2]
+              ? 'issue'
+              : kind;
+          pushRef({
+            kind: chainKind,
+            number: Number(chainMatch[3]),
+            owner: null,
+            repoName: candidateRepo,
+            rawUrl: null,
+            repoQualifierKind,
+          });
+        }
+      }
+
       return ' ';
     },
   );

@@ -285,6 +285,36 @@ export function formatRepoRef(
   return `${repoPrefix}#${number}`;
 }
 
+/**
+ * Formats a prerequisite or dependent identifier with its repository label ALWAYS included,
+ * even when belonging to the current repository (e.g. "Infra #23", "Dashboard PR #91").
+ */
+export function formatPrerequisiteRef(
+  targetRepoName: string | null | undefined,
+  currentRepoName: string | null | undefined,
+  number: number | null | undefined,
+  kind: 'issue' | 'pull_request' | 'draft' = 'issue',
+  shortNameMap?: Map<string, string>,
+  targetOwner?: string | null,
+  currentOwner?: string | null,
+): string {
+  const effectiveRepo = targetRepoName || currentRepoName || null;
+  const ownerDiffers =
+    Boolean(targetOwner) &&
+    Boolean(currentOwner) &&
+    targetOwner!.toLowerCase() !== currentOwner!.toLowerCase();
+
+  const repoLabel = effectiveRepo
+    ? ownerDiffers
+      ? `${targetOwner}/${effectiveRepo}`
+      : resolveShortRepoName(effectiveRepo, shortNameMap)
+    : '';
+
+  if (number == null) return repoLabel;
+  const numberToken = kind === 'pull_request' ? `PR #${number}` : `#${number}`;
+  return repoLabel ? `${repoLabel} ${numberToken}` : numberToken;
+}
+
 export function formatPrerequisiteSource(
   source: import('../types').PrerequisiteSource,
   sourcePrNumber?: number | null,

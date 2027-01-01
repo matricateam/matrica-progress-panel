@@ -11,6 +11,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   HelpCircle,
+  Info,
   LayoutList,
   LogOut,
   Moon,
@@ -71,6 +72,16 @@ import {
   type NotificationSoundPreset,
 } from './utils/notificationSound';
 import { NonJsonResponseError, parseJsonResponse } from './utils/apiClient';
+import { computeProjectDownstreamImpact } from './utils/downstreamImpact';
+import {
+  FINAL_PREREQ_FILTER_LABEL,
+  NO_OPEN_PREREQS_FILTER_LABEL,
+  TEAM_IMPACT_SORT_EXPLANATION,
+  TEAM_IMPACT_SORT_LABEL,
+  buildProjectPrioritizationIndex,
+  matchesDependencyFilters,
+  sortTrackedItemsByMode,
+} from './utils/taskPrioritization';
 import { loadCachedSnapshot, saveCachedSnapshot } from './utils/snapshotCache';
 
 const AUTO_SYNC_SECONDS = 30;
@@ -254,6 +265,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState(initialUrl.searchQuery);
   const [sortMode, setSortMode] = useState<SortMode>(initialUrl.sortMode);
   const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>(initialUrl.priorityFilter);
+  const [filterNoOpenPrereqs, setFilterNoOpenPrereqs] = useState<boolean>(
+    initialUrl.noOpenPrerequisites,
+  );
+  const [filterFinalPrereq, setFilterFinalPrereq] = useState<boolean>(
+    initialUrl.onlyFinalPrerequisite,
+  );
   const [showCompleted, setShowCompleted] = useState(initialUrl.showCompleted);
   const [density, setDensity] = useState<DensityMode>(initialUrl.density);
   const [pendingUrlItemId, setPendingUrlItemId] = useState<string | null>(initialUrl.itemId);
@@ -270,6 +287,8 @@ export default function App() {
   const [mobileSummaryExpanded, setMobileSummaryExpanded] = useState(false);
   const [viewHelpOpen, setViewHelpOpen] = useState(false);
   const viewHelpRef = useRef<HTMLDivElement | null>(null);
+  const [sortHelpOpen, setSortHelpOpen] = useState(false);
+  const sortHelpRef = useRef<HTMLDivElement | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [standupCopied, setStandupCopied] = useState(false);
 
@@ -348,6 +367,28 @@ export default function App() {
     };
   }, [viewHelpOpen]);
 
+  useEffect(() => {
+    if (sortMode !== 'team_impact') setSortHelpOpen(false);
+  }, [sortMode]);
+
+  useEffect(() => {
+    if (!sortHelpOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSortHelpOpen(false);
+    };
+    const handlePointer = (e: PointerEvent) => {
+      if (sortHelpRef.current && !sortHelpRef.current.contains(e.target as Node)) {
+        setSortHelpOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    document.addEventListener('pointerdown', handlePointer);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      document.removeEventListener('pointerdown', handlePointer);
+    };
+  }, [sortHelpOpen]);
+
   const handleChangeCurrentMe = useCallback((personId: string | null) => {
     setCurrentMeId(personId);
     if (typeof window !== 'undefined') {
@@ -366,6 +407,8 @@ export default function App() {
       searchQuery,
       sortMode,
       priorityFilter,
+      noOpenPrerequisites: filterNoOpenPrereqs,
+      onlyFinalPrerequisite: filterFinalPrereq,
       showCompleted,
       density,
       itemId: selectedItem?.id ?? pendingUrlItemId,
@@ -378,6 +421,8 @@ export default function App() {
     searchQuery,
     sortMode,
     priorityFilter,
+    filterNoOpenPrereqs,
+    filterFinalPrereq,
     showCompleted,
     density,
     selectedItem,
@@ -395,6 +440,8 @@ export default function App() {
       setSearchQuery(next.searchQuery);
       setSortMode(next.sortMode);
       setPriorityFilter(next.priorityFilter);
+      setFilterNoOpenPrereqs(next.noOpenPrerequisites);
+      setFilterFinalPrereq(next.onlyFinalPrerequisite);
       setShowCompleted(next.showCompleted);
       setDensity(next.density);
       if (next.itemId) {
@@ -998,6 +1045,33 @@ export default function App() {
     return map;
   }, [data]);
 
+  // Compute downstream impact and Phase 4 prioritization/prerequisite metrics strictly across
+  // the complete available project dataset, independently of active UI filters, selected repos,
+  // selected users, or completed-item visibility.
+  const dependencyAnalysisContext = useMemo(
+    () => ({
+      isStale: Boolean(data?.isStale || isShowingCachedSnapshot),
+      staleReason: data?.staleReason ?? null,
+      enrichmentStatus: data?.enrichmentStatus ?? null,
+    }),
+    [data?.isStale, data?.staleReason, data?.enrichmentStatus, isShowingCachedSnapshot],
+  );
+
+  const downstreamImpactByItemId = useMemo(
+    () => computeProjectDownstreamImpact(data?.items || [], dependencyAnalysisContext),
+    [data?.items, dependencyAnalysisContext],
+  );
+
+  const prioritizationIndex = useMemo(
+    () =>
+      buildProjectPrioritizationIndex(
+        data?.items || [],
+        dependencyAnalysisContext,
+        downstreamImpactByItemId,
+      ),
+    [data?.items, dependencyAnalysisContext, downstreamImpactByItemId],
+  );
+
   const shortRepoNames = useMemo(
     () => buildShortRepoNameMap(data?.repositories || []),
     [data?.repositories],
@@ -1106,6 +1180,20 @@ export default function App() {
         }
       }
 
+      if (
+        (filterNoOpenPrereqs || filterFinalPrereq) &&
+        !matchesDependencyFilters(
+          item,
+          {
+            noOpenPrerequisites: filterNoOpenPrereqs,
+            onlyFinalPrerequisite: filterFinalPrereq,
+          },
+          prioritizationIndex,
+        )
+      ) {
+        return false;
+      }
+
       const q = searchQuery.trim().toLowerCase();
       if (q) {
         const haystack = [
@@ -1140,35 +1228,21 @@ export default function App() {
 
       return true;
     },
-    [showCompleted, selectedRepoId, priorityFilter, actionFilter, searchQuery],
+    [
+      showCompleted,
+      selectedRepoId,
+      priorityFilter,
+      actionFilter,
+      filterNoOpenPrereqs,
+      filterFinalPrereq,
+      prioritizationIndex,
+      searchQuery,
+    ],
   );
 
   const sortTrackedItems = useCallback(
-    (list: TrackedItem[]) =>
-      [...list].sort((a, b) => {
-        if (a.pendingKind === 'completed' && b.pendingKind !== 'completed') return 1;
-        if (a.pendingKind !== 'completed' && b.pendingKind === 'completed') return -1;
-
-        if (sortMode === 'priority') {
-          const metaA = extractItemMeta(a);
-          const metaB = extractItemMeta(b);
-          if (metaA.priorityRank !== metaB.priorityRank) {
-            return metaA.priorityRank - metaB.priorityRank;
-          }
-          if (metaA.isBug !== metaB.isBug) {
-            return metaA.isBug ? -1 : 1;
-          }
-        }
-        if (sortMode === 'recent_updated') {
-          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-        }
-        if (sortMode === 'repo') {
-          const repoCmp = a.repoName.localeCompare(b.repoName);
-          if (repoCmp !== 0) return repoCmp;
-        }
-        return new Date(a.waitingSince).getTime() - new Date(b.waitingSince).getTime();
-      }),
-    [sortMode],
+    (list: TrackedItem[]) => sortTrackedItemsByMode(list, sortMode, prioritizationIndex),
+    [sortMode, prioritizationIndex],
   );
 
   const filteredItems = useMemo<TrackedItem[]>(() => {
@@ -1325,6 +1399,8 @@ export default function App() {
     (selectedPersonId ? 1 : 0) +
     (actionFilter !== 'active' ? 1 : 0) +
     (priorityFilter !== 'all' ? 1 : 0) +
+    (filterNoOpenPrereqs ? 1 : 0) +
+    (filterFinalPrereq ? 1 : 0) +
     (searchQuery.trim() !== '' ? 1 : 0) +
     (showCompleted ? 1 : 0);
 
@@ -1335,6 +1411,8 @@ export default function App() {
     setSelectedPersonId(null);
     setActionFilter('active');
     setPriorityFilter('all');
+    setFilterNoOpenPrereqs(false);
+    setFilterFinalPrereq(false);
     setSearchQuery('');
     setShowCompleted(false);
   };
@@ -1842,6 +1920,10 @@ export default function App() {
               onChangePriorityFilter={setPriorityFilter}
               sortMode={sortMode}
               onChangeSortMode={setSortMode}
+              filterNoOpenPrereqs={filterNoOpenPrereqs}
+              onToggleFilterNoOpenPrereqs={() => setFilterNoOpenPrereqs((prev) => !prev)}
+              filterFinalPrereq={filterFinalPrereq}
+              onToggleFilterFinalPrereq={() => setFilterFinalPrereq((prev) => !prev)}
               density={density}
               onChangeDensity={setDensity}
               showCompleted={showCompleted}
@@ -2261,18 +2343,83 @@ export default function App() {
                   <option value="bug">فقط باگ‌ها</option>
                 </select>
 
-                {/* Sort Select */}
-                <select
-                  aria-label="مرتب‌سازی"
-                  value={sortMode}
-                  onChange={(e) => setSortMode(e.target.value as SortMode)}
-                  className="h-9 px-2.5 text-xs rounded-[8px] mp-input cursor-pointer"
+                {/* Sort Select + Quiet Contextual Explanation for Impact Mode */}
+                <div ref={sortHelpRef} className="relative inline-flex items-center gap-1">
+                  <select
+                    aria-label="مرتب‌سازی"
+                    value={sortMode}
+                    onChange={(e) => setSortMode(e.target.value as SortMode)}
+                    title={sortMode === 'team_impact' ? TEAM_IMPACT_SORT_EXPLANATION : undefined}
+                    className="h-9 px-2.5 text-xs rounded-[8px] mp-input cursor-pointer"
+                  >
+                    <option value="oldest_waiting">قدیمی‌ترین انتظار</option>
+                    <option value="team_impact" title={TEAM_IMPACT_SORT_EXPLANATION}>
+                      {TEAM_IMPACT_SORT_LABEL}
+                    </option>
+                    <option value="priority">اولویت (P0 اول)</option>
+                    <option value="recent_updated">جدیدترین تغییر</option>
+                    <option value="repo">بر اساس ریپازیتوری</option>
+                  </select>
+
+                  {sortMode === 'team_impact' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setSortHelpOpen((prev) => !prev)}
+                        aria-expanded={sortHelpOpen}
+                        aria-label="توضیح مرتب‌سازی بر اساس تأثیر بر پیشرفت تیم"
+                        title={TEAM_IMPACT_SORT_EXPLANATION}
+                        className={`h-9 w-8 inline-flex items-center justify-center rounded-[8px] border transition-colors cursor-pointer shrink-0 ${
+                          sortHelpOpen
+                            ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                            : 'mp-control text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <Info className="w-3.5 h-3.5" />
+                      </button>
+
+                      {sortHelpOpen && (
+                        <div
+                          role="tooltip"
+                          className="absolute start-0 top-full mt-1.5 z-40 w-[280px] mp-popover rounded-[10px] px-3 py-2.5 text-start"
+                        >
+                          <p className="text-[11.5px] leading-5 text-[var(--text-secondary)]">
+                            {TEAM_IMPACT_SORT_EXPLANATION}
+                          </p>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {/* Optional Dependency Filters */}
+                <button
+                  type="button"
+                  aria-pressed={filterNoOpenPrereqs}
+                  onClick={() => setFilterNoOpenPrereqs((prev) => !prev)}
+                  title="نمایش کارهایی که پیش‌نیاز باز یا نامشخص ندارند و اطلاعات وابستگی آن‌ها کامل است"
+                  className={`h-9 inline-flex items-center px-2.5 text-xs font-medium rounded-[8px] border transition-colors whitespace-nowrap cursor-pointer ${
+                    filterNoOpenPrereqs
+                      ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                      : 'mp-control'
+                  }`}
                 >
-                  <option value="oldest_waiting">قدیمی‌ترین انتظار</option>
-                  <option value="priority">اولویت (P0 اول)</option>
-                  <option value="recent_updated">جدیدترین تغییر</option>
-                  <option value="repo">بر اساس ریپازیتوری</option>
-                </select>
+                  {NO_OPEN_PREREQS_FILTER_LABEL}
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={filterFinalPrereq}
+                  onClick={() => setFilterFinalPrereq((prev) => !prev)}
+                  title="نمایش کارهایی که آخرین پیش‌نیاز تأییدشده حداقل یک کار وابسته دیگر هستند"
+                  className={`h-9 inline-flex items-center px-2.5 text-xs font-medium rounded-[8px] border transition-colors whitespace-nowrap cursor-pointer ${
+                    filterFinalPrereq
+                      ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                      : 'mp-control'
+                  }`}
+                >
+                  {FINAL_PREREQ_FILTER_LABEL}
+                </button>
 
                 {/* Density Segmented Control */}
                 <div
@@ -2446,6 +2593,26 @@ export default function App() {
                         <X className="w-3 h-3 text-[var(--text-muted)]" />
                       </button>
                     )}
+                    {filterNoOpenPrereqs && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterNoOpenPrereqs(false)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
+                      >
+                        <span>{NO_OPEN_PREREQS_FILTER_LABEL}</span>
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
+                      </button>
+                    )}
+                    {filterFinalPrereq && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterFinalPrereq(false)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
+                      >
+                        <span>{FINAL_PREREQ_FILTER_LABEL}</span>
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
+                      </button>
+                    )}
                     {searchQuery.trim() !== '' && (
                       <button
                         type="button"
@@ -2509,6 +2676,10 @@ export default function App() {
                 <PersonQueueView
                   items={filteredItems}
                   allPendingItems={data.items}
+                  itemsById={itemsById}
+                  downstreamImpactByItemId={downstreamImpactByItemId}
+                  prioritizationIndex={prioritizationIndex}
+                  sortMode={sortMode}
                   externalDependentItems={externalDependentItemsForPerson}
                   shortRepoNames={shortRepoNames}
                   density={density}
@@ -2527,6 +2698,8 @@ export default function App() {
               ) : viewMode === 'waiting_for' ? (
                 <WaitingForView
                   items={filteredItems}
+                  itemsById={itemsById}
+                  downstreamImpactByItemId={downstreamImpactByItemId}
                   shortRepoNames={shortRepoNames}
                   density={density}
                   currentMeId={currentMeId}
@@ -2544,6 +2717,8 @@ export default function App() {
                 <RepoMatrixView
                   repositories={visibleRepos}
                   items={filteredItems}
+                  itemsById={itemsById}
+                  downstreamImpactByItemId={downstreamImpactByItemId}
                   shortRepoNames={shortRepoNames}
                   density={density}
                   collapsedGroups={collapsedGroups}
@@ -2561,6 +2736,9 @@ export default function App() {
               ) : (
                 <AllItemsTableView
                   items={filteredItems}
+                  itemsById={itemsById}
+                  downstreamImpactByItemId={downstreamImpactByItemId}
+                  sortMode={sortMode}
                   shortRepoNames={shortRepoNames}
                   density={density}
                   onSelectItem={setSelectedItem}
@@ -2583,6 +2761,11 @@ export default function App() {
 
       <ItemDetailDrawer
         item={selectedItem}
+        itemsById={itemsById}
+        downstreamImpact={
+          selectedItem ? downstreamImpactByItemId.get(selectedItem.id) ?? null : null
+        }
+        shortRepoNames={shortRepoNames}
         onClose={() => {
           setSelectedItem(null);
           setPendingUrlItemId(null);

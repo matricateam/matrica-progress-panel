@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -8,17 +8,21 @@ import {
   ArrowUpDown,
   ArrowUpLeft,
   CheckCircle2,
-  Circle,
+  ChevronDown,
   CircleAlert,
   Clock,
+  CornerUpLeft,
   GitPullRequest,
-  Link2,
+  HelpCircle,
+  RefreshCw,
 } from 'lucide-react';
-import type { PersonInfo, TrackedItem } from '../types';
+import type { DownstreamImpactSummary, PersonInfo, TrackedItem } from '../types';
 import {
-  formatPrerequisiteBreakdown,
-  getItemPrerequisiteCounts,
-} from '../utils/dependencyCounts';
+  buildUnifiedPrerequisites,
+  formatDependentCountLabel,
+  formatFinalPrerequisiteSummary,
+} from '../utils/dependencyPresentation';
+import { computeDownstreamImpactForItem } from '../utils/downstreamImpact';
 import {
   PENDING_KIND_META,
   formatRelativePersianTime,
@@ -32,12 +36,22 @@ import {
   extractItemMeta,
   getSlaBadgeInfo,
   type DensityMode,
+  type SortMode,
 } from '../utils/itemMeta';
 import { IssueCardRow, PriorityChips, type PrChipLink } from './IssueCardRow';
 import { PersonAvatar } from './PersonAvatar';
+import {
+  DownstreamDependentsSection,
+  ExpandedPrerequisitesPanel,
+  PrerequisiteSegmentedBar,
+  PrerequisiteSummaryLine,
+} from './PrerequisiteSections';
 
 interface AllItemsTableViewProps {
   items: TrackedItem[];
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpactByItemId?: ReadonlyMap<string, DownstreamImpactSummary>;
+  sortMode?: SortMode;
   shortRepoNames: Map<string, string>;
   density: DensityMode;
   onSelectItem: (item: TrackedItem) => void;
@@ -59,9 +73,13 @@ interface HoverPreviewState {
 function TableRowHoverPreview({
   preview,
   shortRepoNames,
+  downstreamImpactByItemId,
+  itemsById,
 }: {
   preview: HoverPreviewState | null;
   shortRepoNames: Map<string, string>;
+  downstreamImpactByItemId?: ReadonlyMap<string, DownstreamImpactSummary>;
+  itemsById?: ReadonlyMap<string, TrackedItem>;
 }) {
   if (typeof document === 'undefined') return null;
 
@@ -85,7 +103,12 @@ function TableRowHoverPreview({
           }}
           className="pointer-events-none z-40 rounded-[12px] mp-popover overflow-hidden"
         >
-          <HoverPreviewBody item={preview.item} shortRepoNames={shortRepoNames} />
+          <HoverPreviewBody
+            item={preview.item}
+            shortRepoNames={shortRepoNames}
+            downstreamImpact={downstreamImpactByItemId?.get(preview.item.id) ?? null}
+            itemsById={itemsById}
+          />
         </motion.div>
       )}
     </AnimatePresence>,
@@ -96,9 +119,13 @@ function TableRowHoverPreview({
 function HoverPreviewBody({
   item,
   shortRepoNames,
+  downstreamImpact,
+  itemsById,
 }: {
   item: TrackedItem;
   shortRepoNames: Map<string, string>;
+  downstreamImpact?: DownstreamImpactSummary | null;
+  itemsById?: ReadonlyMap<string, TrackedItem>;
 }) {
   const meta = PENDING_KIND_META[item.pendingKind];
   const sla = getSlaBadgeInfo(item.waitingSince, item.pendingCategory, item.pendingKind);
@@ -234,40 +261,87 @@ function HoverPreviewBody({
         </div>
 
         <div className="col-span-4 p-3.5 space-y-2">
-          <div className="text-[11px] font-semibold text-[var(--text-muted)]">
-            پیش‌نیازها و وابستگی‌ها
-          </div>
-          {item.prerequisites.length > 0 ? (
-            <ul className="space-y-1.5">
-              {item.prerequisites.slice(0, 3).map((prereq) => {
-                const isDone = prereq.status === 'done';
-                const isOpen = prereq.status === 'open';
-                return (
-                  <li key={prereq.id} className="flex items-start gap-1.5 min-w-0">
-                    {isDone ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 sem-text-emerald shrink-0 mt-0.5" />
-                    ) : isOpen ? (
-                      <CircleAlert className="w-3.5 h-3.5 sem-text-amber shrink-0 mt-0.5" />
-                    ) : (
-                      <Circle className="w-3 h-3 text-[var(--text-faint)] shrink-0 mt-0.5" />
-                    )}
-                    <span className={`truncate ${isDone ? 'text-[var(--text-muted)] line-through' : 'text-[var(--text-secondary)]'}`}>
-                      {prereq.label}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <div className="text-[var(--text-faint)]">پیش‌نیازی ثبت نشده</div>
-          )}
+          {(() => {
+            const unified = buildUnifiedPrerequisites(item, { itemsById });
+            const impact =
+              downstreamImpact ??
+              computeDownstreamImpactForItem(item, itemsById ? Array.from(itemsById.values()) : []);
+            const blockingCount = impact.totalUnresolvedDependents;
+            const confirmedImpactLabel =
+              impact.finalPrerequisiteCount > 0
+                ? formatFinalPrerequisiteSummary(impact.finalPrerequisiteCount)
+                : '';
+            const previewList = [...unified.open, ...unified.unknown, ...unified.done].slice(0, 3);
+            return (
+              <>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-[11px] font-semibold text-[var(--text-muted)]">
+                    پیش‌نیازهای این کار
+                  </div>
+                  {unified.counts.total > 0 && (
+                    <PrerequisiteSummaryLine
+                      summary={unified.summary}
+                      hasCircular={unified.hasCircular}
+                      compact
+                      showProgressBar={false}
+                      className="text-[11px]"
+                    />
+                  )}
+                </div>
 
-          {(item.blockingItems ?? []).length > 0 && (
-            <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--text-muted)]">
-              <Link2 className="w-3 h-3 shrink-0" />
-              <span>مسدودکننده {item.blockingItems!.length} مورد</span>
-            </div>
-          )}
+                {previewList.length > 0 ? (
+                  <ul className="space-y-1.5">
+                    {previewList.map((entry) => {
+                      const isDone = entry.status === 'done';
+                      const isOpen = entry.status === 'open';
+                      return (
+                        <li key={entry.id} className="flex items-start gap-1.5 min-w-0">
+                          {isDone ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 sem-text-emerald shrink-0 mt-0.5" />
+                          ) : isOpen ? (
+                            <CircleAlert className="w-3.5 h-3.5 sem-text-amber shrink-0 mt-0.5" />
+                          ) : (
+                            <HelpCircle className="w-3.5 h-3.5 text-[var(--sem-neutral-fg)] shrink-0 mt-0.5" />
+                          )}
+                          <span
+                            className={`truncate ${
+                              isDone
+                                ? 'text-[var(--text-muted)] line-through'
+                                : 'text-[var(--text-secondary)]'
+                            }`}
+                          >
+                            {entry.title}
+                          </span>
+                          {entry.isCircular && (
+                            <RefreshCw className="w-3 h-3 sem-text-coral shrink-0 mt-0.5" />
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="text-[var(--text-faint)]">—</div>
+                )}
+
+                {blockingCount > 0 && (
+                  <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--text-muted)]">
+                    <CornerUpLeft className="w-3 h-3 shrink-0 opacity-75" />
+                    <span className="tabular-nums">{formatDependentCountLabel(blockingCount)}</span>
+                    {confirmedImpactLabel && (
+                      <>
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">
+                          ·
+                        </span>
+                        <span className="sem-text-emerald opacity-85 tabular-nums">
+                          {confirmedImpactLabel}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
 
         <div className="col-span-3 p-3.5 space-y-2">
@@ -301,6 +375,9 @@ function HoverPreviewBody({
 
 export function AllItemsTableView({
   items,
+  itemsById,
+  downstreamImpactByItemId,
+  sortMode,
   shortRepoNames,
   density,
   onSelectItem,
@@ -311,6 +388,21 @@ export function AllItemsTableView({
   const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
   const [sortKey, setSortKey] = useState<TableSortKey | null>(null);
   const [sortDir, setSortDir] = useState<SortDirection>('asc');
+  const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => new Set());
+
+  // Keep table ordering synchronized whenever the global sorting dropdown changes
+  useEffect(() => {
+    setSortKey(null);
+  }, [sortMode]);
+
+  const toggleExpandedRow = useCallback((itemId: string) => {
+    setExpandedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  }, []);
 
   const clearHoverTimer = useCallback(() => {
     if (hoverTimerRef.current !== null) {
@@ -458,6 +550,8 @@ export function AllItemsTableView({
                 prLinks={prLinks}
                 shortRepoNames={shortRepoNames}
                 density={density}
+                itemsById={itemsById}
+                downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                 onSelectItem={onSelectItem}
                 onSelectItemById={onSelectItemById}
                 metadataRow={
@@ -507,7 +601,7 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="sticky start-0 z-20 bg-[var(--surface-elevated)] py-2.5 px-4 font-medium whitespace-nowrap min-w-[240px] max-w-[350px] shadow-[-1px_0_0_0_var(--border-subtle)]"
+                  className="sticky start-0 z-20 bg-[var(--surface-elevated)] py-2.5 px-3 font-medium whitespace-nowrap w-[236px] xl:w-[290px] shadow-[-1px_0_0_0_var(--border-subtle)]"
                 >
                   <button
                     type="button"
@@ -521,6 +615,21 @@ export function AllItemsTableView({
                 </th>
                 <th
                   scope="col"
+                  className="py-2.5 px-2.5 font-medium whitespace-nowrap min-w-[148px] max-w-[205px]"
+                >
+                  پیش‌نیازها و PR
+                </th>
+                <th scope="col" className="py-2.5 px-2.5 font-medium whitespace-nowrap">
+                  وضعیت
+                </th>
+                <th
+                  scope="col"
+                  className="py-2.5 px-2.5 font-medium whitespace-nowrap min-w-[108px] max-w-[148px]"
+                >
+                  مسئول اقدام
+                </th>
+                <th
+                  scope="col"
                   aria-sort={
                     sortKey === 'repo'
                       ? sortDir === 'asc'
@@ -528,7 +637,7 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[110px] max-w-[160px]"
+                  className="py-2.5 px-2.5 font-medium whitespace-nowrap min-w-[82px] max-w-[118px]"
                 >
                   <button
                     type="button"
@@ -539,17 +648,11 @@ export function AllItemsTableView({
                     {renderSortIcon('repo')}
                   </button>
                 </th>
-                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap">
-                  وضعیت
-                </th>
-                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[125px] max-w-[175px]">
-                  مسئول اقدام
-                </th>
-                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[115px] max-w-[155px]">
+                <th
+                  scope="col"
+                  className="py-2.5 px-2.5 font-medium whitespace-nowrap min-w-[96px] max-w-[132px]"
+                >
                   منتظر نتیجه
-                </th>
-                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[110px] max-w-[155px]">
-                  PR و وابستگی
                 </th>
                 <th
                   scope="col"
@@ -560,7 +663,7 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="py-2.5 px-4 font-medium whitespace-nowrap text-end"
+                  className="py-2.5 px-3 font-medium whitespace-nowrap text-end"
                 >
                   <button
                     type="button"
@@ -600,32 +703,45 @@ export function AllItemsTableView({
                   }
                 }
 
-                const prereqCounts = getItemPrerequisiteCounts(item);
-                const prereqBreakdown = formatPrerequisiteBreakdown(prereqCounts);
-                const blockingCount = (item.blockingItems ?? []).length;
+                const unified = buildUnifiedPrerequisites(item, { itemsById });
+                const prereqCounts = unified.counts;
+                const blockingItems = item.blockingItems ?? [];
+                const impact =
+                  downstreamImpactByItemId?.get(item.id) ??
+                  computeDownstreamImpactForItem(
+                    item,
+                    itemsById ? Array.from(itemsById.values()) : [],
+                  );
+                const blockingCount = impact.totalUnresolvedDependents;
+                const confirmedImpactLabel =
+                  impact.finalPrerequisiteCount > 0
+                    ? formatFinalPrerequisiteSummary(impact.finalPrerequisiteCount)
+                    : '';
+                const hasAnyDeps = prereqCounts.total > 0 || blockingCount > 0;
+                const isRowExpanded = expandedRowIds.has(item.id);
                 const displayRepo = resolveShortRepoName(item.repoName, shortRepoNames);
 
                 return (
-                  <tr
-                    key={item.id}
-                    onMouseEnter={(e) => handleRowMouseEnter(item, e.currentTarget)}
-                    onClick={(e) => {
-                      const target = e.target as HTMLElement | null;
-                      if (target?.closest('a, button')) return;
-                      hidePreview();
-                      onSelectItem(item);
-                    }}
-                    className={`group hover:bg-[var(--surface-hover)]/65 transition-colors duration-150 cursor-pointer ${
-                      isCritical ? 'bg-[var(--sem-coral-bg)]/30' : ''
-                    }`}
-                  >
+                  <Fragment key={item.id}>
+                    <tr
+                      onMouseEnter={(e) => handleRowMouseEnter(item, e.currentTarget)}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        if (target?.closest('a, button')) return;
+                        hidePreview();
+                        onSelectItem(item);
+                      }}
+                      className={`group hover:bg-[var(--surface-hover)]/65 transition-colors duration-150 cursor-pointer ${
+                        isCritical ? 'bg-[var(--sem-coral-bg)]/30' : ''
+                      }`}
+                    >
                     {/* Col 1 (Sticky): Issue / Priority / Title + GitHub Link */}
                     <td
-                      className={`sticky start-0 z-10 bg-[var(--surface-primary)] group-hover:bg-[var(--surface-hover)] ${cellPadY} px-4 min-w-[240px] max-w-[350px] shadow-[-1px_0_0_0_var(--border-subtle)] transition-colors duration-150`}
+                      className={`sticky start-0 z-10 bg-[var(--surface-primary)] group-hover:bg-[var(--surface-hover)] ${cellPadY} px-3 w-[236px] xl:w-[290px] shadow-[-1px_0_0_0_var(--border-subtle)] transition-colors duration-150`}
                     >
-                      <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="flex items-start justify-between gap-1.5 min-w-0 max-w-[212px] xl:max-w-[266px]">
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-baseline gap-1.5 flex-wrap">
+                          <div className="flex items-baseline gap-1.5 min-w-0">
                             <PriorityChips item={item} inline />
                             {item.number !== null && (
                               <bdi
@@ -641,7 +757,7 @@ export function AllItemsTableView({
                                 hidePreview();
                                 onSelectItem(item);
                               }}
-                              className="text-start text-[13.5px] font-[550] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate max-w-full cursor-pointer focus-visible:outline-none focus-visible:underline"
+                              className="text-start text-[13.5px] font-[550] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate min-w-0 flex-1 cursor-pointer focus-visible:outline-none focus-visible:underline"
                               title={item.title}
                             >
                               {item.title}
@@ -667,91 +783,79 @@ export function AllItemsTableView({
                       </div>
                     </td>
 
-                    {/* Col 2: Repository */}
-                    <td className={`${cellPadY} px-3 min-w-[110px] max-w-[160px]`}>
-                      <div
-                        title={item.repoName}
-                        className="font-mono text-[12px] text-[var(--text-secondary)] truncate text-left"
-                      >
-                        <bdi dir="ltr">{displayRepo}</bdi>
-                      </div>
-                    </td>
-
-                    {/* Col 3: Status */}
-                    <td className={`${cellPadY} px-3 whitespace-nowrap`}>
-                      <span
-                        title={meta.label}
-                        className={`inline-flex items-center px-1.5 py-[2px] rounded-[5px] text-[11px] font-medium ${meta.badgeClass}`}
-                      >
-                        {meta.shortLabel}
-                      </span>
-                    </td>
-
-                    {/* Col 4: Actor */}
-                    <td className={`${cellPadY} px-3 min-w-[125px] max-w-[175px]`}>
-                      {item.waitingOn.length > 0 ? (
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <PersonAvatar person={item.waitingOn[0]} size="xs" />
-                          <span
-                            className="text-[12.5px] font-medium text-[var(--text-primary)] truncate"
-                            title={item.waitingOn.map((p) => p.displayName).join('، ')}
+                    {/* Col 2: Prerequisites (primary, directly next to issue title) & PR / Downstream Dependents */}
+                    <td className={`${cellPadY} px-2.5 min-w-[148px] max-w-[205px]`}>
+                      <div className="flex flex-col gap-1 min-w-0 max-w-[180px] xl:max-w-[205px]">
+                        {hasAnyDeps && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              hidePreview();
+                              toggleExpandedRow(item.id);
+                            }}
+                            aria-expanded={isRowExpanded}
+                            className="inline-flex flex-col items-start gap-1 py-0.5 px-1.5 -ms-1.5 rounded-[6px] text-start hover:bg-[var(--surface-elevated)] transition-colors duration-150 cursor-pointer mp-focus max-w-full"
                           >
-                            {item.waitingOn[0].displayName}
-                            {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
-                          </span>
-                        </div>
-                      ) : externalEntries.length > 0 ? (
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {uniqueExtPeople[0] && (
-                            <PersonAvatar person={uniqueExtPeople[0]} size="xs" />
-                          )}
-                          <span
-                            className="text-[12.5px] font-medium sem-text-violet truncate"
-                            title={
-                              uniqueExtPeople.length > 0
-                                ? `در پیش‌نیاز: ${uniqueExtPeople.map((p) => p.displayName).join('، ')}`
-                                : 'منتظر موارد دیگر'
-                            }
-                          >
-                            {uniqueExtPeople[0]
-                              ? `${uniqueExtPeople[0].displayName}${uniqueExtPeople.length > 1 ? ` +${uniqueExtPeople.length - 1}` : ''}`
-                              : 'در پیش‌نیاز'}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-xs text-[var(--text-muted)]">
-                          {item.pendingKind === 'completed'
-                            ? '—'
-                            : item.pendingKind === 'unassigned_review'
-                              ? 'بدون Reviewer'
-                              : 'بدون مسئول'}
-                        </span>
-                      )}
-                    </td>
+                            {prereqCounts.total > 0 ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 max-w-full">
+                                  <PrerequisiteSummaryLine
+                                    summary={unified.summary}
+                                    hasCircular={unified.hasCircular}
+                                    compact={density === 'compact'}
+                                    showProgressBar={false}
+                                    className="text-[12px]"
+                                  />
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 transition-transform duration-150 ${
+                                      isRowExpanded ? 'rotate-180' : ''
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                                {density !== 'compact' && prereqCounts.total > 1 && (
+                                  <PrerequisiteSegmentedBar summary={unified.summary} widthClass="w-16" />
+                                )}
+                              </>
+                            ) : (
+                              <span className="inline-flex flex-col items-start gap-0.5 text-[11.5px] text-[var(--text-muted)]">
+                                <span className="inline-flex items-center gap-1.5">
+                                  <CornerUpLeft className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                                  <span className="tabular-nums">
+                                    {formatDependentCountLabel(blockingCount)}
+                                  </span>
+                                  <ChevronDown
+                                    className={`w-3 h-3 shrink-0 opacity-75 transition-transform duration-150 ${
+                                      isRowExpanded ? 'rotate-180' : ''
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                </span>
+                                {density !== 'compact' && confirmedImpactLabel && (
+                                  <span className="text-[11px] sem-text-emerald opacity-85 font-normal tabular-nums ps-4">
+                                    {confirmedImpactLabel}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </button>
+                        )}
 
-                    {/* Col 5: Requester */}
-                    <td className={`${cellPadY} px-3 min-w-[115px] max-w-[155px]`}>
-                      {item.requestersWaiting.length > 0 ? (
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <PersonAvatar person={item.requestersWaiting[0]} size="xs" />
-                          <span
-                            className="text-[12.5px] text-[var(--text-secondary)] truncate"
-                            title={item.requestersWaiting.map((p) => p.displayName).join('، ')}
-                          >
-                            {item.requestersWaiting[0].displayName}
-                            {item.requestersWaiting.length > 1
-                              ? ` +${item.requestersWaiting.length - 1}`
-                              : ''}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-xs text-[var(--text-faint)]">—</span>
-                      )}
-                    </td>
+                        {prereqCounts.total > 0 && blockingCount > 0 && (
+                          <div className="flex flex-col gap-0.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                              <CornerUpLeft className="w-3 h-3 shrink-0 opacity-70" aria-hidden="true" />
+                              <span>{formatDependentCountLabel(blockingCount)}</span>
+                            </span>
+                            {density !== 'compact' && confirmedImpactLabel && (
+                              <span className="sem-text-emerald opacity-85 font-normal ps-4 truncate">
+                                {confirmedImpactLabel}
+                              </span>
+                            )}
+                          </div>
+                        )}
 
-                    {/* Col 6: PR & Dependencies */}
-                    <td className={`${cellPadY} px-3 min-w-[110px] max-w-[155px]`}>
-                      <div className="flex flex-col gap-1 min-w-0">
                         {visiblePrs.length > 0 && (
                           <div className="flex items-center gap-1.5 min-w-0">
                             {(() => {
@@ -793,30 +897,100 @@ export function AllItemsTableView({
                           </div>
                         )}
 
-                        {(prereqCounts.total > 0 || blockingCount > 0) && (
-                          <div
-                            className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap"
-                            title={prereqBreakdown || undefined}
-                          >
-                            <Link2 className="w-3 h-3 sem-text-violet shrink-0" />
-                            <span>
-                              {prereqCounts.total > 0 ? `${prereqCounts.total} پیش‌نیاز` : ''}
-                              {prereqCounts.total > 0 && blockingCount > 0 ? ' · ' : ''}
-                              {blockingCount > 0 ? `${blockingCount} وابسته` : ''}
+                        {visiblePrs.length === 0 && !hasAnyDeps && (
+                          <span className="text-xs text-[var(--text-faint)]">—</span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Col 3: Status */}
+                    <td className={`${cellPadY} px-2.5 whitespace-nowrap`}>
+                      <span
+                        title={meta.label}
+                        className={`inline-flex items-center px-1.5 py-[2px] rounded-[5px] text-[11px] font-medium ${meta.badgeClass}`}
+                      >
+                        {meta.shortLabel}
+                      </span>
+                    </td>
+
+                    {/* Col 4: Actor */}
+                    <td className={`${cellPadY} px-2.5 min-w-[108px] max-w-[148px]`}>
+                      <div className="max-w-[116px] xl:max-w-[144px]">
+                        {item.waitingOn.length > 0 ? (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <PersonAvatar person={item.waitingOn[0]} size="xs" />
+                            <span
+                              className="text-[12.5px] font-medium text-[var(--text-primary)] truncate"
+                              title={item.waitingOn.map((p) => p.displayName).join('، ')}
+                            >
+                              {item.waitingOn[0].displayName}
+                              {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
                             </span>
                           </div>
+                        ) : externalEntries.length > 0 ? (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {uniqueExtPeople[0] && (
+                              <PersonAvatar person={uniqueExtPeople[0]} size="xs" />
+                            )}
+                            <span
+                              className="text-[12.5px] font-medium sem-text-violet truncate"
+                              title={
+                                uniqueExtPeople.length > 0
+                                  ? `در پیش‌نیاز: ${uniqueExtPeople.map((p) => p.displayName).join('، ')}`
+                                  : 'منتظر موارد دیگر'
+                              }
+                            >
+                              {uniqueExtPeople[0]
+                                ? `${uniqueExtPeople[0].displayName}${uniqueExtPeople.length > 1 ? ` +${uniqueExtPeople.length - 1}` : ''}`
+                                : 'در پیش‌نیاز'}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-[var(--text-muted)]">
+                            {item.pendingKind === 'completed'
+                              ? '—'
+                              : item.pendingKind === 'unassigned_review'
+                                ? 'بدون Reviewer'
+                                : 'بدون مسئول'}
+                          </span>
                         )}
+                      </div>
+                    </td>
 
-                        {visiblePrs.length === 0 &&
-                          prereqCounts.total === 0 &&
-                          blockingCount === 0 && (
-                            <span className="text-xs text-[var(--text-faint)]">—</span>
-                          )}
+                    {/* Col 5: Repository */}
+                    <td className={`${cellPadY} px-2.5 min-w-[82px] max-w-[118px]`}>
+                      <div
+                        title={item.repoName}
+                        className="font-mono text-[12px] text-[var(--text-secondary)] truncate text-left max-w-[88px] xl:max-w-[114px]"
+                      >
+                        <bdi dir="ltr">{displayRepo}</bdi>
+                      </div>
+                    </td>
+
+                    {/* Col 6: Requester */}
+                    <td className={`${cellPadY} px-2.5 min-w-[96px] max-w-[132px]`}>
+                      <div className="max-w-[100px] xl:max-w-[128px]">
+                        {item.requestersWaiting.length > 0 ? (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <PersonAvatar person={item.requestersWaiting[0]} size="xs" />
+                            <span
+                              className="text-[12.5px] text-[var(--text-secondary)] truncate"
+                              title={item.requestersWaiting.map((p) => p.displayName).join('، ')}
+                            >
+                              {item.requestersWaiting[0].displayName}
+                              {item.requestersWaiting.length > 1
+                                ? ` +${item.requestersWaiting.length - 1}`
+                                : ''}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-[var(--text-faint)]">—</span>
+                        )}
                       </div>
                     </td>
 
                     {/* Col 7: SLA Wait Duration */}
-                    <td className={`${cellPadY} px-4 whitespace-nowrap text-end`}>
+                    <td className={`${cellPadY} px-3 whitespace-nowrap text-end`}>
                       <span
                         className={`inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums ${
                           sla.tier === 'urgent'
@@ -834,6 +1008,45 @@ export function AllItemsTableView({
                       </span>
                     </td>
                   </tr>
+
+                  {isRowExpanded && hasAnyDeps && (
+                    <tr className="bg-[var(--surface-elevated)]/45">
+                      <td colSpan={7} className="px-5 py-3.5">
+                        <div className="space-y-3 max-w-4xl">
+                          {prereqCounts.total > 0 && (
+                            <ExpandedPrerequisitesPanel
+                              item={item}
+                              unified={unified}
+                              shortRepoNames={shortRepoNames}
+                              variant="inline"
+                              onSelectItemById={onSelectItemById}
+                            />
+                          )}
+                          {blockingCount > 0 && (
+                            <div
+                              className={
+                                prereqCounts.total > 0
+                                  ? 'pt-2 border-t border-[var(--border-subtle)]/80'
+                                  : ''
+                              }
+                            >
+                              <DownstreamDependentsSection
+                                dependents={blockingItems}
+                                impact={impact}
+                                currentRepoName={item.repoName}
+                                currentRepoOwner={item.repoOwner}
+                                shortRepoNames={shortRepoNames}
+                                variant="inline"
+                                compact={density === 'compact'}
+                                onSelectItemById={onSelectItemById}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
                 );
               })}
             </tbody>
@@ -841,7 +1054,12 @@ export function AllItemsTableView({
         </div>
       </div>
 
-      <TableRowHoverPreview preview={hoverPreview} shortRepoNames={shortRepoNames} />
+      <TableRowHoverPreview
+        preview={hoverPreview}
+        shortRepoNames={shortRepoNames}
+        downstreamImpactByItemId={downstreamImpactByItemId}
+        itemsById={itemsById}
+      />
     </div>
   );
 }

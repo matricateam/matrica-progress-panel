@@ -20,6 +20,12 @@ import {
 import type { PersonInfo, ProjectRepo } from '../types';
 import { resolveShortRepoName } from '../utils/formatters';
 import type { DensityMode, PriorityFilter, SortMode } from '../utils/itemMeta';
+import {
+  FINAL_PREREQ_FILTER_LABEL,
+  NO_OPEN_PREREQS_FILTER_LABEL,
+  TEAM_IMPACT_SORT_EXPLANATION,
+  TEAM_IMPACT_SORT_LABEL,
+} from '../utils/taskPrioritization';
 import { PersonAvatar } from './PersonAvatar';
 
 export interface PersonRosterEntry {
@@ -45,6 +51,10 @@ interface DashboardSidebarContentProps {
   onChangePriorityFilter?: (next: PriorityFilter) => void;
   sortMode?: SortMode;
   onChangeSortMode?: (next: SortMode) => void;
+  filterNoOpenPrereqs?: boolean;
+  onToggleFilterNoOpenPrereqs?: () => void;
+  filterFinalPrereq?: boolean;
+  onToggleFilterFinalPrereq?: () => void;
   density?: DensityMode;
   onChangeDensity?: (next: DensityMode) => void;
   showCompleted?: boolean;
@@ -85,6 +95,10 @@ export function DashboardSidebarContent({
   onChangePriorityFilter,
   sortMode = 'oldest_waiting',
   onChangeSortMode,
+  filterNoOpenPrereqs = false,
+  onToggleFilterNoOpenPrereqs,
+  filterFinalPrereq = false,
+  onToggleFilterFinalPrereq,
   density = 'detailed',
   onChangeDensity,
   showCompleted = false,
@@ -185,9 +199,13 @@ export function DashboardSidebarContent({
                     id="mobile-sort-select"
                     value={sortMode}
                     onChange={(e) => onChangeSortMode(e.target.value as SortMode)}
+                    title={sortMode === 'team_impact' ? TEAM_IMPACT_SORT_EXPLANATION : undefined}
                     className="w-full px-2.5 py-2 text-xs rounded-[8px] mp-input cursor-pointer"
                   >
                     <option value="oldest_waiting">قدیمی‌ترین انتظار</option>
+                    <option value="team_impact" title={TEAM_IMPACT_SORT_EXPLANATION}>
+                      {TEAM_IMPACT_SORT_LABEL}
+                    </option>
                     <option value="priority">اولویت (P0 اول)</option>
                     <option value="recent_updated">جدیدترین تغییر</option>
                     <option value="repo">بر اساس ریپازیتوری</option>
@@ -195,6 +213,52 @@ export function DashboardSidebarContent({
                 </div>
               )}
             </div>
+
+            {sortMode === 'team_impact' && (
+              <p className="px-0.5 text-[11px] leading-4 text-[var(--text-muted)]">
+                {TEAM_IMPACT_SORT_EXPLANATION}
+              </p>
+            )}
+
+            {(onToggleFilterNoOpenPrereqs || onToggleFilterFinalPrereq) && (
+              <div className="space-y-1.5">
+                <span className="block px-0.5 text-[11.5px] font-medium text-[var(--text-muted)]">
+                  فیلتر وابستگی‌ها
+                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {onToggleFilterNoOpenPrereqs && (
+                    <button
+                      type="button"
+                      aria-pressed={filterNoOpenPrereqs}
+                      onClick={onToggleFilterNoOpenPrereqs}
+                      title="نمایش کارهایی که پیش‌نیاز باز یا نامشخص ندارند و اطلاعات وابستگی آن‌ها کامل است"
+                      className={`inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-[8px] border transition-colors cursor-pointer whitespace-nowrap ${
+                        filterNoOpenPrereqs
+                          ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                          : 'mp-control'
+                      }`}
+                    >
+                      {NO_OPEN_PREREQS_FILTER_LABEL}
+                    </button>
+                  )}
+                  {onToggleFilterFinalPrereq && (
+                    <button
+                      type="button"
+                      aria-pressed={filterFinalPrereq}
+                      onClick={onToggleFilterFinalPrereq}
+                      title="نمایش کارهایی که آخرین پیش‌نیاز تأییدشده حداقل یک کار وابسته دیگر هستند"
+                      className={`inline-flex items-center px-2.5 py-1.5 text-xs font-medium rounded-[8px] border transition-colors cursor-pointer whitespace-nowrap ${
+                        filterFinalPrereq
+                          ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                          : 'mp-control'
+                      }`}
+                    >
+                      {FINAL_PREREQ_FILTER_LABEL}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-2 flex-wrap">
               {onChangeDensity && (

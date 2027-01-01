@@ -1,5 +1,5 @@
 import { ArrowUpLeft, CheckCircle2, ChevronDown, FolderGit2 } from 'lucide-react';
-import type { PersonInfo, ProjectRepo, TrackedItem } from '../types';
+import type { DownstreamImpactSummary, PersonInfo, ProjectRepo, TrackedItem } from '../types';
 import { formatRepoRef, isSafeExternalUrl, resolveShortRepoName } from '../utils/formatters';
 import type { DensityMode } from '../utils/itemMeta';
 import { IssueCardRow, type PrChipLink } from './IssueCardRow';
@@ -9,6 +9,8 @@ interface RepoMatrixViewProps {
   repositories: ProjectRepo[];
   shortRepoNames: Map<string, string>;
   items: TrackedItem[];
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpactByItemId?: ReadonlyMap<string, DownstreamImpactSummary>;
   density: DensityMode;
   collapsedGroups: Set<string>;
   onToggleGroup: (groupKey: string) => void;
@@ -21,6 +23,8 @@ export function RepoMatrixView({
   repositories,
   shortRepoNames,
   items,
+  itemsById,
+  downstreamImpactByItemId,
   density,
   collapsedGroups,
   onToggleGroup,
@@ -252,6 +256,8 @@ export function RepoMatrixView({
                         shortRepoNames={shortRepoNames}
                         hideRepoInMeta
                         density={density}
+                        itemsById={itemsById}
+                        downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                         endAccessory={endAccessory}
                         onSelectItem={onSelectItem}
                         onSelectItemById={onSelectItemById}

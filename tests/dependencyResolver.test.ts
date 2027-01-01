@@ -669,3 +669,138 @@ describe('dependencyResolver — reciprocal dependencies & genuine cycle detecti
     });
   });
 });
+
+describe('dependencyResolver — natural-language repository-qualified references', () => {
+  const exactPersianComment = 'پس از تأیید و ادغام، Dashboard شامل #91 لازم است.';
+
+  it('resolves "پس از تأیید و ادغام، Dashboard شامل #91 لازم است." on matrica-infra#13 to matrica-dashboard PR #91', () => {
+    const repos: RepoMeta[] = [
+      { id: 'r-infra', name: 'matrica-infra', nameWithOwner: 'matricateam/matrica-infra', owner: 'matricateam' },
+      { id: 'r-dashboard', name: 'matrica-dashboard', nameWithOwner: 'matricateam/matrica-dashboard', owner: 'matricateam' },
+      { id: 'r-control', name: 'matrica-control', nameWithOwner: 'matricateam/matrica-control', owner: 'matricateam' },
+    ];
+
+    const infra13 = makeItem({
+      id: 'item-infra-13',
+      repoId: 'r-infra',
+      repoName: 'matrica-infra',
+      number: 13,
+      title: 'Production rollout checklist',
+      url: 'https://github.com/matricateam/matrica-infra/issues/13',
+    });
+
+    const ctx = buildContext({
+      repos,
+      items: [infra13],
+      externalRefs: [
+        {
+          id: 'pr-dash-91',
+          kind: 'pull_request',
+          number: 91,
+          title: 'feat(dashboard): support production cluster config',
+          url: 'https://github.com/matricateam/matrica-dashboard/pull/91',
+          state: 'OPEN',
+          owner: 'matricateam',
+          repoName: 'matrica-dashboard',
+          nameWithOwner: 'matricateam/matrica-dashboard',
+        },
+      ],
+    });
+
+    const raws = extractPrerequisitesFromText({
+      text: exactPersianComment,
+      source: 'issue_comment',
+      fromCodeReview: false,
+    });
+
+    const resolved = resolvePrerequisitesForItem(infra13, raws, ctx);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].refOwner, 'matricateam');
+    assert.equal(resolved[0].refRepoName, 'matrica-dashboard');
+    assert.equal(resolved[0].refType, 'pull_request');
+    assert.equal(resolved[0].refNumber, 91);
+    assert.equal(resolved[0].refUrl, 'https://github.com/matricateam/matrica-dashboard/pull/91');
+    assert.equal(resolved[0].canonicalKey, 'matricateam/matrica-dashboard:pull_request:91');
+    assert.equal(resolved[0].status, 'open');
+  });
+
+  it('also resolves resource type from tracked PR records in fullPrById', () => {
+    const repos: RepoMeta[] = [
+      { id: 'r-infra', name: 'matrica-infra', nameWithOwner: 'matricateam/matrica-infra', owner: 'matricateam' },
+      { id: 'r-dashboard', name: 'matrica-dashboard', nameWithOwner: 'matricateam/matrica-dashboard', owner: 'matricateam' },
+    ];
+    const infra13 = makeItem({
+      id: 'item-infra-13',
+      repoId: 'r-infra',
+      repoName: 'matrica-infra',
+      number: 13,
+      title: 'Infra task',
+    });
+
+    const ctx = buildContext({
+      repos,
+      items: [infra13],
+      prs: [
+        {
+          id: 'pr-dash-91',
+          number: 91,
+          title: 'Dashboard PR #91',
+          url: 'https://github.com/matricateam/matrica-dashboard/pull/91',
+          state: 'MERGED',
+          repository: {
+            id: 'r-dashboard',
+            name: 'matrica-dashboard',
+            nameWithOwner: 'matricateam/matrica-dashboard',
+          },
+        },
+      ],
+    });
+
+    const raws = extractPrerequisitesFromText({
+      text: exactPersianComment,
+      source: 'issue_comment',
+      fromCodeReview: false,
+    });
+    const resolved = resolvePrerequisitesForItem(infra13, raws, ctx);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].refType, 'pull_request');
+    assert.equal(resolved[0].refRepoName, 'matrica-dashboard');
+    assert.equal(resolved[0].refUrl, 'https://github.com/matricateam/matrica-dashboard/pull/91');
+    assert.equal(resolved[0].status, 'done');
+  });
+
+  it('never generates a misleading local matrica-infra/issues/91 link when repository resolution is ambiguous or missing', () => {
+    const ambiguousRepos: RepoMeta[] = [
+      { id: 'r-infra', name: 'matrica-infra', nameWithOwner: 'matricateam/matrica-infra', owner: 'matricateam' },
+      { id: 'r-dash-1', name: 'matrica-dashboard', nameWithOwner: 'matricateam/matrica-dashboard', owner: 'matricateam' },
+      { id: 'r-dash-2', name: 'admin-dashboard', nameWithOwner: 'matricateam/admin-dashboard', owner: 'matricateam' },
+    ];
+    const infra13 = makeItem({
+      id: 'item-infra-13',
+      repoId: 'r-infra',
+      repoName: 'matrica-infra',
+      number: 13,
+      title: 'Infra task',
+    });
+
+    const ambiguousCtx = buildContext({ repos: ambiguousRepos, items: [infra13] });
+    const raws = extractPrerequisitesFromText({
+      text: exactPersianComment,
+      source: 'issue_comment',
+      fromCodeReview: false,
+    });
+    const ambiguousResolved = resolvePrerequisitesForItem(infra13, raws, ambiguousCtx);
+    assert.equal(ambiguousResolved.length, 1);
+    assert.equal(ambiguousResolved[0].status, 'unknown');
+    assert.equal(ambiguousResolved[0].refUrl, null);
+    assert.notEqual(ambiguousResolved[0].refRepoName, 'matrica-infra');
+
+    // Also when matrica-dashboard is absent from known repos altogether
+    const localOnlyCtx = buildContext({ repos: [ambiguousRepos[0]], items: [infra13] });
+    const localOnlyResolved = resolvePrerequisitesForItem(infra13, raws, localOnlyCtx);
+    assert.equal(localOnlyResolved.length, 1);
+    assert.equal(localOnlyResolved[0].status, 'unknown');
+    assert.equal(localOnlyResolved[0].refUrl, null);
+    assert.notEqual(localOnlyResolved[0].refRepoName, 'matrica-infra');
+  });
+});

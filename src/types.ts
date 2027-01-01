@@ -153,6 +153,62 @@ export interface DependentItemRef {
   isCircular?: boolean;
 }
 
+export type DownstreamImpactCategory = 'final_prerequisite' | 'still_waiting' | 'unknown';
+
+export type DownstreamImpactUncertaintyCode =
+  | 'stale_data'
+  | 'incomplete_relationships'
+  | 'missing_dependent_data'
+  | 'unknown_prerequisites'
+  | 'unknown_relationship_entries'
+  | 'circular_dependency';
+
+export interface DownstreamDependentImpact {
+  id: string;
+  kind: 'issue' | 'pull_request' | 'draft';
+  number: number | null;
+  owner: string | null;
+  repoName: string;
+  canonicalKey: string;
+  title: string;
+  url: string | null;
+  category: DownstreamImpactCategory;
+  /** Number of other confirmed open prerequisites remaining on this dependent if the current item is completed. */
+  remainingOpenCount: number;
+  /** Number of unknown-status prerequisites on this dependent. */
+  unknownPrerequisiteCount: number;
+  /** True when the dependency edge between this dependent and the current item belongs to a cycle. */
+  isCircular: boolean;
+  /** True when this dependent is present in the tracked dataset and supports internal drawer navigation. */
+  canNavigateInternally: boolean;
+  /** Machine-readable uncertainty cause when category === 'unknown'. */
+  uncertaintyCode: DownstreamImpactUncertaintyCode | null;
+  /** Brief Persian explanation of uncertainty when category === 'unknown'. */
+  uncertaintyReason: string | null;
+}
+
+export interface DownstreamImpactSummary {
+  /** True when the current item is already completed (potential impact is intentionally not calculated). */
+  isCurrentItemCompleted: boolean;
+  /** Total unique unresolved direct dependents across all three categories. */
+  totalUnresolvedDependents: number;
+  /** Dependents for which the current item is the final confirmed outstanding prerequisite. */
+  finalPrerequisite: DownstreamDependentImpact[];
+  /** Dependents with other confirmed remaining open prerequisites. */
+  stillWaiting: DownstreamDependentImpact[];
+  /** Dependents whose impact cannot be reliably determined. */
+  unknown: DownstreamDependentImpact[];
+  finalPrerequisiteCount: number;
+  stillWaitingCount: number;
+  unknownCount: number;
+}
+
+export interface DownstreamImpactContext {
+  isStale?: boolean;
+  staleReason?: string | null;
+  enrichmentStatus?: SyncEnrichmentStatus | null;
+}
+
 export interface LinkedPullRequest {
   id: string;
   number: number;

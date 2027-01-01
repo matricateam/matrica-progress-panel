@@ -1,14 +1,14 @@
-import type { ProjectStatusResponse, TrackedItem } from '../types';
+import type { ProjectStatusResponse, TrackedItem } from '../types.ts';
 import {
   PENDING_KIND_META,
   formatClockTime,
   formatShortDuration,
   getWaitingAgeHours,
-} from './formatters';
+} from './formatters.ts';
 
 export type ViewMode = 'action_by' | 'waiting_for' | 'repos' | 'table';
 export type ActionFilter = 'active' | 'code_review' | 'implementation' | 'backlog_blocked' | 'all';
-export type SortMode = 'oldest_waiting' | 'recent_updated' | 'priority' | 'repo';
+export type SortMode = 'oldest_waiting' | 'team_impact' | 'recent_updated' | 'priority' | 'repo';
 export type PriorityFilter = 'all' | 'P0' | 'P1' | 'P2' | 'bug';
 export type DensityMode = 'detailed' | 'compact';
 
@@ -122,6 +122,8 @@ export interface UrlFilterState {
   searchQuery: string;
   sortMode: SortMode;
   priorityFilter: PriorityFilter;
+  noOpenPrerequisites: boolean;
+  onlyFinalPrerequisite: boolean;
   showCompleted: boolean;
   density: DensityMode;
   itemId: string | null;
@@ -137,6 +139,7 @@ const VALID_STAGES: ReadonlySet<string> = new Set([
 ]);
 const VALID_SORTS: ReadonlySet<string> = new Set([
   'oldest_waiting',
+  'team_impact',
   'recent_updated',
   'priority',
   'repo',
@@ -154,6 +157,8 @@ export function readUrlFilterState(): UrlFilterState {
       searchQuery: '',
       sortMode: 'oldest_waiting',
       priorityFilter: 'all',
+      noOpenPrerequisites: false,
+      onlyFinalPrerequisite: false,
       showCompleted: false,
       density: 'detailed',
       itemId: null,
@@ -179,6 +184,8 @@ export function readUrlFilterState(): UrlFilterState {
       rawPriority && VALID_PRIORITIES.has(rawPriority)
         ? (rawPriority as PriorityFilter)
         : 'all',
+    noOpenPrerequisites: params.get('no_open_prereq') === '1',
+    onlyFinalPrerequisite: params.get('final_prereq') === '1',
     showCompleted: params.get('completed') === '1',
     density: rawDensity && VALID_DENSITIES.has(rawDensity) ? (rawDensity as DensityMode) : 'detailed',
     itemId: params.get('item') || null,
@@ -195,6 +202,8 @@ export function writeUrlFilterState(state: UrlFilterState): void {
   if (state.searchQuery.trim()) params.set('q', state.searchQuery.trim());
   if (state.sortMode !== 'oldest_waiting') params.set('sort', state.sortMode);
   if (state.priorityFilter !== 'all') params.set('priority', state.priorityFilter);
+  if (state.noOpenPrerequisites) params.set('no_open_prereq', '1');
+  if (state.onlyFinalPrerequisite) params.set('final_prereq', '1');
   if (state.showCompleted) params.set('completed', '1');
   if (state.density !== 'detailed') params.set('density', state.density);
   if (state.itemId) params.set('item', state.itemId);

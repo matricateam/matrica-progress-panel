@@ -1,13 +1,21 @@
 import { ChevronDown, Layers, Link2, Users } from 'lucide-react';
-import type { PersonInfo, TrackedItem } from '../types';
+import type { DownstreamImpactSummary, PersonInfo, TrackedItem } from '../types';
 import { PENDING_KIND_META, formatRepoRef, resolveShortRepoName } from '../utils/formatters';
-import type { DensityMode } from '../utils/itemMeta';
+import type { DensityMode, SortMode } from '../utils/itemMeta';
+import {
+  sortTrackedItemsByMode,
+  type ProjectPrioritizationIndex,
+} from '../utils/taskPrioritization';
 import { IssueCardRow, type PrChipLink } from './IssueCardRow';
 import { PersonAvatar } from './PersonAvatar';
 
 interface PersonQueueViewProps {
   items: TrackedItem[];
   allPendingItems: TrackedItem[];
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpactByItemId?: ReadonlyMap<string, DownstreamImpactSummary>;
+  prioritizationIndex?: ProjectPrioritizationIndex;
+  sortMode?: SortMode;
   externalDependentItems?: TrackedItem[];
   shortRepoNames: Map<string, string>;
   density: DensityMode;
@@ -32,6 +40,8 @@ interface PersonGroup {
 function PersonItemRow({
   item,
   currentPersonId,
+  itemsById,
+  downstreamImpact,
   highlightPersonId,
   shortRepoNames,
   density,
@@ -40,6 +50,8 @@ function PersonItemRow({
 }: {
   item: TrackedItem;
   currentPersonId?: string;
+  itemsById?: ReadonlyMap<string, TrackedItem>;
+  downstreamImpact?: DownstreamImpactSummary | null;
   highlightPersonId?: string | null;
   shortRepoNames: Map<string, string>;
   density: DensityMode;
@@ -146,6 +158,8 @@ function PersonItemRow({
       prLinks={prLinks}
       shortRepoNames={shortRepoNames}
       density={density}
+      itemsById={itemsById}
+      downstreamImpact={downstreamImpact}
       highlightPersonId={highlightPersonId}
       onSelectItem={onSelectItem}
       onSelectItemById={onSelectItemById}
@@ -190,6 +204,10 @@ function PersonItemRow({
 export function PersonQueueView({
   items,
   allPendingItems,
+  itemsById,
+  downstreamImpactByItemId,
+  prioritizationIndex,
+  sortMode,
   externalDependentItems = [],
   shortRepoNames,
   density,
@@ -293,6 +311,30 @@ export function PersonQueueView({
       } else {
         group.otherItems.push(item);
       }
+    }
+  }
+
+  if (sortMode === 'team_impact' && prioritizationIndex) {
+    for (const group of groupMap.values()) {
+      const actorOpts = { actorId: group.person.id };
+      group.reviewItems = sortTrackedItemsByMode(
+        group.reviewItems,
+        'team_impact',
+        prioritizationIndex,
+        actorOpts,
+      );
+      group.implementationItems = sortTrackedItemsByMode(
+        group.implementationItems,
+        'team_impact',
+        prioritizationIndex,
+        actorOpts,
+      );
+      group.otherItems = sortTrackedItemsByMode(
+        group.otherItems,
+        'team_impact',
+        prioritizationIndex,
+        actorOpts,
+      );
     }
   }
 
@@ -438,6 +480,8 @@ export function PersonQueueView({
                           currentPersonId={group.person.id}
                           shortRepoNames={shortRepoNames}
                           density={density}
+                          itemsById={itemsById}
+                          downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                           onSelectItem={onSelectItem}
                           onSelectItemById={onSelectItemById}
                         />
@@ -467,6 +511,8 @@ export function PersonQueueView({
                           currentPersonId={group.person.id}
                           shortRepoNames={shortRepoNames}
                           density={density}
+                          itemsById={itemsById}
+                          downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                           onSelectItem={onSelectItem}
                           onSelectItemById={onSelectItemById}
                         />
@@ -484,6 +530,8 @@ export function PersonQueueView({
                         currentPersonId={group.person.id}
                         shortRepoNames={shortRepoNames}
                         density={density}
+                        itemsById={itemsById}
+                        downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                         onSelectItem={onSelectItem}
                         onSelectItemById={onSelectItemById}
                       />
@@ -519,6 +567,8 @@ export function PersonQueueView({
                 highlightPersonId={selectedPersonId}
                 shortRepoNames={shortRepoNames}
                 density={density}
+                itemsById={itemsById}
+                downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                 onSelectItem={onSelectItem}
                 onSelectItemById={onSelectItemById}
               />
@@ -570,6 +620,8 @@ export function PersonQueueView({
                     item={item}
                     shortRepoNames={shortRepoNames}
                     density={density}
+                    itemsById={itemsById}
+                    downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                     onSelectItem={onSelectItem}
                     onSelectItemById={onSelectItemById}
                   />
@@ -623,6 +675,8 @@ export function PersonQueueView({
                     item={item}
                     shortRepoNames={shortRepoNames}
                     density={density}
+                    itemsById={itemsById}
+                    downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                     onSelectItem={onSelectItem}
                     onSelectItemById={onSelectItemById}
                   />
@@ -674,6 +728,8 @@ export function PersonQueueView({
                     item={item}
                     shortRepoNames={shortRepoNames}
                     density={density}
+                    itemsById={itemsById}
+                    downstreamImpact={downstreamImpactByItemId?.get(item.id) ?? null}
                     onSelectItem={onSelectItem}
                     onSelectItemById={onSelectItemById}
                   />
