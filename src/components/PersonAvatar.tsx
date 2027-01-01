@@ -8,19 +8,18 @@ interface PersonAvatarProps {
 }
 
 const SIZE_CLASSES: Record<NonNullable<PersonAvatarProps['size']>, string> = {
-  xs: 'w-5 h-5 text-[10px]',
-  sm: 'w-7 h-7 text-[11px]',
-  md: 'w-9 h-9 text-xs',
+  xs: 'w-5 h-5 text-[9.5px]',
+  sm: 'w-6 h-6 text-[10.5px]',
+  md: 'w-8 h-8 text-[11.5px]',
 };
 
 const TINT_PALETTE = [
-  'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-200',
-  'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200',
-  'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-200',
-  'bg-violet-100 text-violet-800 dark:bg-violet-900/50 dark:text-violet-200',
-  'bg-rose-100 text-rose-800 dark:bg-rose-900/50 dark:text-rose-200',
-  'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200',
-  'bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-200',
+  'sem-blue',
+  'sem-emerald',
+  'sem-amber',
+  'sem-violet',
+  'sem-coral',
+  'sem-neutral',
 ];
 
 function getInitials(name: string): string {
@@ -56,7 +55,7 @@ export function PersonAvatar({ person, size = 'sm' }: PersonAvatarProps) {
 
   return (
     <span
-      className={`${sizeClass} relative rounded-full shrink-0 inline-flex items-center justify-center font-semibold border border-slate-200/80 dark:border-slate-700/80 overflow-hidden select-none ${tintClass}`}
+      className={`${sizeClass} relative rounded-full shrink-0 inline-flex items-center justify-center font-semibold overflow-hidden select-none ${tintClass}`}
       title={person.displayName}
     >
       <span aria-hidden="true" className="leading-none">

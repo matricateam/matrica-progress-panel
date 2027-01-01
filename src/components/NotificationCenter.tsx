@@ -32,44 +32,44 @@ export function NotificationToasts({
   return (
     <div
       aria-live="polite"
-      className="fixed bottom-4 left-4 z-40 flex flex-col gap-2.5 w-[min(380px,calc(100vw-2rem))] pointer-events-none"
+      className="fixed bottom-4 start-4 z-40 flex flex-col gap-2.5 w-[min(380px,calc(100vw-2rem))] pointer-events-none"
     >
       <AnimatePresence>
         {toasts.map((toast) => (
           <motion.div
             key={toast.id}
-            initial={{ opacity: 0, y: 16 }}
+            initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 12 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="pointer-events-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-4 flex items-start gap-3"
+            exit={{ opacity: 0, y: 8 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            className="pointer-events-auto mp-popover rounded-[12px] p-3.5 flex items-start gap-3"
           >
-            <div className="mt-0.5 text-blue-600 dark:text-blue-400 shrink-0">
+            <div className="mt-0.5 text-[var(--accent-primary)] shrink-0">
               <Bell className="w-4 h-4" />
             </div>
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                <span className="text-xs font-semibold text-[var(--accent-primary)]">
                   {toast.title}
                 </span>
-                <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                <bdi dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
                   {formatClockTime(toast.createdAt)}
-                </span>
+                </bdi>
               </div>
-              <p className="text-xs text-slate-700 dark:text-slate-200 leading-5 break-words">
+              <p className="text-xs text-[var(--text-primary)] leading-5 break-words">
                 {toast.detail}
               </p>
               <div className="pt-1 flex items-center justify-between gap-2 text-[11px]">
-                <span dir="ltr" className="font-mono text-slate-500 dark:text-slate-400 truncate">
+                <bdi dir="ltr" className="font-mono text-[var(--text-muted)] truncate">
                   {toast.repoName}
-                </span>
+                </bdi>
                 <button
                   type="button"
                   onClick={() => {
                     onInspect(toast.itemId);
                     onDismiss(toast.id);
                   }}
-                  className="font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+                  className="font-medium text-[var(--accent-primary)] hover:underline whitespace-nowrap cursor-pointer"
                 >
                   مشاهده جزئیات
                 </button>
@@ -79,7 +79,7 @@ export function NotificationToasts({
               type="button"
               onClick={() => onDismiss(toast.id)}
               aria-label="بستن اعلان"
-              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors shrink-0 cursor-pointer"
+              className="p-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors shrink-0 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -164,24 +164,24 @@ export function NotificationPopover({
           ref={panelRef}
           role="dialog"
           aria-label="تنظیمات صدا و اعلان‌ها"
-          initial={{ opacity: 0, y: -6, scale: 0.98 }}
+          initial={{ opacity: 0, y: -6, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -6, scale: 0.98 }}
+          exit={{ opacity: 0, y: -6, scale: 0.985 }}
           transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
-          className="absolute left-0 top-full mt-2 z-50 w-[min(420px,calc(100vw-1.5rem))] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl shadow-xl shadow-slate-900/10 dark:shadow-black/50 overflow-hidden"
+          className="absolute end-0 top-full mt-2 z-50 w-[min(410px,calc(100vw-1.5rem))] mp-popover rounded-[12px] overflow-hidden"
         >
           {/* Header */}
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/80 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-              <Bell className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <span>اعلان‌ها و تنظیمات صدا ({notifications.length})</span>
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <Bell className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+              <span>اعلان‌ها و صدا ({notifications.length})</span>
             </div>
             <div className="flex items-center gap-2">
               {notifications.some((n) => !n.read) && (
                 <button
                   type="button"
                   onClick={onMarkAllRead}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer whitespace-nowrap"
                 >
                   <Check className="w-3.5 h-3.5" />
                   <span>خوانده شد</span>
@@ -191,7 +191,7 @@ export function NotificationPopover({
                 <button
                   type="button"
                   onClick={onClearAll}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:sem-text-coral cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>پاک کردن</span>
@@ -201,29 +201,45 @@ export function NotificationPopover({
                 type="button"
                 onClick={onClose}
                 aria-label="بستن اعلان‌ها"
-                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-md cursor-pointer"
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] rounded-[6px] hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
           </div>
 
+          {/* Non-intrusive OS Notification Prompt when not yet granted */}
+          {browserPermission === 'default' && (
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--accent-primary-soft)] flex items-center justify-between gap-3">
+              <p className="text-[11.5px] leading-5 text-[var(--text-secondary)]">
+                برای دریافت نوتیفیکیشن سیستم‌عامل هنگام کار در تب دیگر، اعلان مرورگر را فعال کنید.
+              </p>
+              <button
+                type="button"
+                onClick={onToggleBrowserNotify}
+                className="px-2.5 py-1.5 text-[11.5px] font-medium rounded-[7px] bg-[var(--accent-primary)] text-white dark:text-[#0B1017] hover:bg-[var(--accent-primary-hover)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                فعال‌سازی
+              </button>
+            </div>
+          )}
+
           {/* Sound & OS Notification Controls */}
-          <div className="px-4 py-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2.5 text-xs">
+          <div className="px-4 py-3 border-b border-[var(--border-subtle)] space-y-2.5 text-xs">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <button
                 type="button"
                 onClick={onToggleSound}
-                className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 font-medium transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 text-[var(--text-primary)] hover:text-[var(--accent-primary)] font-medium transition-colors cursor-pointer whitespace-nowrap"
               >
                 {soundEnabled ? (
                   <>
-                    <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    <Volume2 className="w-4 h-4 sem-text-emerald" />
                     <span>صدای اعلان روشن</span>
                   </>
                 ) : (
                   <>
-                    <VolumeX className="w-4 h-4 text-slate-400" />
+                    <VolumeX className="w-4 h-4 text-[var(--text-muted)]" />
                     <span>صدای اعلان خاموش</span>
                   </>
                 )}
@@ -234,7 +250,7 @@ export function NotificationPopover({
                   aria-label="انتخاب صدای اعلان"
                   value={soundPreset}
                   onChange={(e) => onChangeSoundPreset(e.target.value as NotificationSoundPreset)}
-                  className="px-2 py-1 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                  className="px-2 py-1 text-xs rounded-[6px] mp-input cursor-pointer"
                 >
                   {NOTIFICATION_SOUND_PRESETS.map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -245,21 +261,21 @@ export function NotificationPopover({
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-100 dark:border-slate-800/70">
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-2 border-t border-[var(--border-subtle)]">
               {browserPermission !== 'unsupported' ? (
                 <button
                   type="button"
                   onClick={onToggleBrowserNotify}
-                  className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {browserNotifyEnabled && browserPermission === 'granted' ? (
                     <>
-                      <Bell className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <Bell className="w-3.5 h-3.5 sem-text-emerald" />
                       <span>اعلان سیستم‌عامل فعال</span>
                     </>
                   ) : (
                     <>
-                      <BellOff className="w-3.5 h-3.5 text-slate-400" />
+                      <BellOff className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                       <span>
                         {browserPermission === 'denied'
                           ? 'اعلان سیستم‌عامل مسدود است'
@@ -269,13 +285,13 @@ export function NotificationPopover({
                   )}
                 </button>
               ) : (
-                <span className="text-slate-400">اعلان سیستم‌عامل پشتیبانی نمی‌شود</span>
+                <span className="text-[var(--text-muted)]">اعلان سیستم‌عامل پشتیبانی نمی‌شود</span>
               )}
 
               <button
                 type="button"
                 onClick={onTestNotification}
-                className="font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap"
+                className="font-medium text-[var(--accent-primary)] hover:underline cursor-pointer whitespace-nowrap"
               >
                 تست صدا و اعلان
               </button>
@@ -283,18 +299,18 @@ export function NotificationPopover({
           </div>
 
           {osNotifyNote && (
-            <div className="px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 border-b border-amber-200/70 dark:border-amber-900/50 leading-5">
+            <div className="px-4 py-2.5 text-xs sem-text-amber bg-[var(--sem-amber-bg)] border-b border-[var(--sem-amber-border)] leading-5">
               {osNotifyNote}
             </div>
           )}
 
           {/* Notification History List */}
           {notifications.length === 0 ? (
-            <div className="px-4 py-6 text-center text-xs text-slate-500 dark:text-slate-400 leading-6">
+            <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)] leading-6">
               هنوز مورد جدیدی در بروزرسانی‌های ۳۰ ثانیه‌ای ثبت نشده است. به‌محض اضافه شدن ایشو، PR یا ثبت کامنت/Approve جدید، اینجا مطلع می‌شوید.
             </div>
           ) : (
-            <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 max-h-72 overflow-y-auto">
+            <ul className="divide-y divide-[var(--border-subtle)] max-h-72 overflow-y-auto">
               {notifications.map((n) => {
                 const exists = itemsById.has(n.itemId);
                 return (
@@ -308,26 +324,26 @@ export function NotificationPopover({
                           onClose();
                         }
                       }}
-                      className={`w-full text-right px-4 py-3 flex items-start justify-between gap-3 text-xs transition-colors ${
+                      className={`w-full text-start px-4 py-3 flex items-start justify-between gap-3 text-xs transition-colors ${
                         exists
-                          ? 'hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer'
-                          : 'opacity-70 cursor-default'
-                      } ${!n.read ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''}`}
+                          ? 'hover:bg-[var(--surface-hover)]/70 cursor-pointer'
+                          : 'opacity-65 cursor-default'
+                      } ${!n.read ? 'bg-[var(--accent-primary-soft)]' : ''}`}
                     >
                       <div className="min-w-0 space-y-0.5">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        <div className="font-semibold text-[var(--text-primary)]">
                           {n.title}
                         </div>
-                        <div className="text-slate-600 dark:text-slate-300 leading-5 break-words">
+                        <div className="text-[var(--text-secondary)] leading-5 break-words">
                           {n.detail}
                         </div>
-                        <div dir="ltr" className="font-mono text-[11px] text-slate-400 text-right">
-                          {n.repoName}
+                        <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                          <bdi dir="ltr">{n.repoName}</bdi>
                         </div>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                      <bdi dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
                         {formatClockTime(n.createdAt)}
-                      </span>
+                      </bdi>
                     </button>
                   </li>
                 );

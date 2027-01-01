@@ -83,8 +83,7 @@ export function getSlaBadgeInfo(
     return {
       tier: 'neutral',
       durationText,
-      badgeClass:
-        'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-500/15 dark:bg-slate-800/80 dark:text-slate-400 dark:ring-slate-700',
+      badgeClass: 'text-[var(--text-muted)]',
       label: `مدت زمان: ${durationText}`,
     };
   }
@@ -93,8 +92,7 @@ export function getSlaBadgeInfo(
     return {
       tier: 'urgent',
       durationText,
-      badgeClass:
-        'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/25 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/30 font-semibold',
+      badgeClass: 'sem-coral font-semibold',
       label: `فوری (بیش از ۲۴ ساعت): ${durationText}`,
     };
   }
@@ -103,8 +101,7 @@ export function getSlaBadgeInfo(
     return {
       tier: 'warning',
       durationText,
-      badgeClass:
-        'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/25 font-medium',
+      badgeClass: 'sem-text-amber font-medium',
       label: `هشدار (۴ تا ۲۴ ساعت): ${durationText}`,
     };
   }
@@ -112,8 +109,7 @@ export function getSlaBadgeInfo(
   return {
     tier: 'neutral',
     durationText,
-    badgeClass:
-      'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-500/15 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700',
+    badgeClass: 'text-[var(--text-muted)]',
     label: `عادی (کمتر از ۴ ساعت): ${durationText}`,
   };
 }

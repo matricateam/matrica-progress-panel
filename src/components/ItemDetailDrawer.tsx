@@ -38,13 +38,13 @@ const FOCUSABLE_SELECTOR =
 function reviewStateLabel(state: string): { label: string; colorClass: string } {
   switch (state) {
     case 'APPROVED':
-      return { label: 'تایید شده', colorClass: 'text-emerald-700 dark:text-emerald-400' };
+      return { label: 'تایید شده', colorClass: 'sem-text-emerald' };
     case 'CHANGES_REQUESTED':
-      return { label: 'درخواست اصلاح', colorClass: 'text-rose-700 dark:text-rose-400' };
+      return { label: 'درخواست اصلاح', colorClass: 'sem-text-coral' };
     case 'COMMENTED':
-      return { label: 'کامنت گذاشته', colorClass: 'text-slate-600 dark:text-slate-400' };
+      return { label: 'کامنت گذاشته', colorClass: 'text-[var(--text-secondary)]' };
     default:
-      return { label: state, colorClass: 'text-slate-500 dark:text-slate-400' };
+      return { label: state, colorClass: 'text-[var(--text-muted)]' };
   }
 }
 
@@ -119,7 +119,7 @@ export function ItemDetailDrawer({
             transition={{ duration: 0.16 }}
             onClick={onClose}
             aria-hidden="true"
-            className="fixed inset-0 bg-slate-950/40 dark:bg-slate-950/70 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-black/50 backdrop-blur-[1px]"
           />
 
           <motion.aside
@@ -127,27 +127,29 @@ export function ItemDetailDrawer({
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            initial={{ x: '-100%', opacity: 0.92 }}
+            initial={{ x: '-100%', opacity: 0.94 }}
             animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '-100%', opacity: 0.92 }}
+            exit={{ x: '-100%', opacity: 0.94 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="relative z-10 w-full max-w-lg h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+            style={{ boxShadow: 'var(--shadow-drawer)' }}
+            className="relative z-10 w-full max-w-lg h-full bg-[var(--surface-popover)] border-s border-[var(--border-default)] flex flex-col overflow-hidden"
           >
-            <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-                <span
+            {/* Header — full repository name preserved */}
+            <div className="px-5 sm:px-6 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/65 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] min-w-0">
+                <bdi
                   dir="ltr"
-                  className="font-mono font-medium text-slate-700 dark:text-slate-300 truncate"
+                  className="font-mono font-medium text-[var(--text-secondary)] truncate"
                   title={item.repoName}
                 >
                   {item.repoName}
-                </span>
+                </bdi>
                 {item.number !== null && (
                   <>
                     <span aria-hidden="true">/</span>
-                    <span dir="ltr" className="font-mono tabular-nums shrink-0">
+                    <bdi dir="ltr" className="font-mono tabular-nums shrink-0 text-[var(--text-primary)]">
                       {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
-                    </span>
+                    </bdi>
                   </>
                 )}
               </div>
@@ -158,7 +160,7 @@ export function ItemDetailDrawer({
                     href={item.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-[7px] mp-control whitespace-nowrap"
                   >
                     <span>باز کردن در گیتهاب</span>
                     <ArrowUpLeft className="w-3.5 h-3.5" />
@@ -169,25 +171,27 @@ export function ItemDetailDrawer({
                   type="button"
                   onClick={onClose}
                   aria-label="بستن جزئیات"
-                  className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                  className="p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] rounded-[7px] transition-colors cursor-pointer mp-focus"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-6 space-y-6">
+            <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-5">
               <div className="space-y-2.5">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
-                    className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
+                    className={`inline-flex items-center px-2 py-0.5 rounded-[6px] text-xs font-medium ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
                   >
                     {PENDING_KIND_META[item.pendingKind].label}
                   </span>
                   <PriorityChips item={item} />
                   {sla && (
                     <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] tabular-nums ${sla.badgeClass}`}
+                      className={`inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums ${
+                        sla.tier === 'urgent' ? `px-2 py-0.5 rounded-[6px] ${sla.badgeClass}` : sla.badgeClass
+                      }`}
                       title={sla.label}
                     >
                       {sla.tier === 'urgent' ? (
@@ -195,24 +199,25 @@ export function ItemDetailDrawer({
                       ) : (
                         <Clock className="w-3 h-3 shrink-0 opacity-75" />
                       )}
-                      <span dir="ltr">{sla.durationText}</span>
+                      <bdi dir="ltr">{sla.durationText}</bdi>
                     </span>
                   )}
                 </div>
 
                 <h2
                   id={titleId}
-                  className="text-lg font-bold text-slate-900 dark:text-slate-50 leading-snug"
+                  className="text-[17px] font-[650] text-[var(--text-primary)] leading-snug"
                 >
                   {item.title}
                 </h2>
-                <p className="text-sm text-slate-600 dark:text-slate-400 leading-6">
+                <p className="text-[13.5px] text-[var(--text-secondary)] leading-6">
                   {item.waitingSummary}
                 </p>
               </div>
 
-              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              {/* Next Actor */}
+              <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+                <h3 className="text-[12px] font-semibold text-[var(--text-muted)]">
                   منتظر اقدام چه کسی؟ (مسئول گام بعدی)
                 </h3>
                 {(() => {
@@ -249,13 +254,13 @@ export function ItemDetailDrawer({
                                 {act.actor ? (
                                   <PersonAvatar person={act.actor} size="sm" />
                                 ) : (
-                                  <span className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400 border border-amber-200/80 dark:border-amber-900/60">
+                                  <span className="w-6 h-6 rounded-full shrink-0 inline-flex items-center justify-center sem-amber">
                                     <Users className="w-3.5 h-3.5" />
                                   </span>
                                 )}
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-2 flex-wrap">
-                                    <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                    <span className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
                                       {act.actor
                                         ? act.actor.displayName
                                         : act.pendingKind === 'unassigned_review'
@@ -269,34 +274,30 @@ export function ItemDetailDrawer({
                                           href={act.sourceUrl}
                                           target="_blank"
                                           rel="noopener noreferrer"
-                                          dir="ltr"
-                                          className="font-mono text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                          className="font-mono text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors"
                                         >
-                                          {sourceRef}
+                                          <bdi dir="ltr">{sourceRef}</bdi>
                                         </a>
                                       ) : (
-                                        <span
-                                          dir="ltr"
-                                          className="font-mono text-[11px] text-slate-500 dark:text-slate-400"
-                                        >
+                                        <bdi dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)]">
                                           {sourceRef}
-                                        </span>
+                                        </bdi>
                                       ))}
                                   </div>
                                   {act.actor?.handle && (
-                                    <div dir="ltr" className="font-mono text-xs text-slate-500">
-                                      {act.actor.handle}
+                                    <div className="font-mono text-[11.5px] text-[var(--text-muted)]">
+                                      <bdi dir="ltr">{act.actor.handle}</bdi>
                                     </div>
                                   )}
                                   {directActions.length > 1 && (
-                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-4">
+                                    <div className="text-[11.5px] text-[var(--text-muted)] mt-0.5 leading-4">
                                       {act.summary}
                                     </div>
                                   )}
                                 </div>
                               </div>
                               <span
-                                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${actMeta.badgeClass}`}
+                                className={`px-1.5 py-[2px] rounded-[5px] text-[11px] font-medium whitespace-nowrap shrink-0 ${actMeta.badgeClass}`}
                               >
                                 {actMeta.shortLabel}
                               </span>
@@ -315,18 +316,18 @@ export function ItemDetailDrawer({
                             <div className="flex items-center gap-2.5 min-w-0">
                               <PersonAvatar person={person} size="sm" />
                               <div className="min-w-0">
-                                <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                <div className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
                                   {person.displayName}
                                 </div>
                                 {person.handle && (
-                                  <div dir="ltr" className="font-mono text-xs text-slate-500">
-                                    {person.handle}
+                                  <div className="font-mono text-[11.5px] text-[var(--text-muted)]">
+                                    <bdi dir="ltr">{person.handle}</bdi>
                                   </div>
                                 )}
                               </div>
                             </div>
                             <span
-                              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
+                              className={`px-1.5 py-[2px] rounded-[5px] text-[11px] font-medium ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
                             >
                               {PENDING_KIND_META[item.pendingKind].shortLabel}
                             </span>
@@ -337,7 +338,7 @@ export function ItemDetailDrawer({
                   }
 
                   return (
-                    <p className="text-sm text-slate-600 dark:text-slate-400 leading-6">
+                    <p className="text-[13.5px] text-[var(--text-secondary)] leading-6">
                       {item.pendingKind === 'waiting_on_external'
                         ? 'این ایشو در حال حاضر اقدام مستقیم جداگانه‌ای ندارد و تکمیل آن منتظر اقدام دیگران روی ایشوها یا Pull Requestهای مرتبط دیگر است.'
                         : item.pendingKind === 'unassigned_review'
@@ -357,12 +358,11 @@ export function ItemDetailDrawer({
                   <div
                     className={`pt-2 text-xs ${
                       item.pendingKind === 'ready_to_merge'
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : item.pendingKind === 'mentioned_awaiting_response'
-                          ? 'text-violet-700 dark:text-violet-400'
-                          : item.pendingKind === 'commented_awaiting_author'
-                            ? 'text-blue-700 dark:text-blue-400'
-                            : 'text-rose-700 dark:text-rose-400'
+                        ? 'sem-text-emerald'
+                        : item.pendingKind === 'mentioned_awaiting_response' ||
+                            item.pendingKind === 'commented_awaiting_author'
+                          ? 'sem-text-violet'
+                          : 'sem-text-coral'
                     }`}
                   >
                     {item.pendingKind === 'ready_to_merge'
@@ -377,22 +377,22 @@ export function ItemDetailDrawer({
                 )}
 
                 {item.activeMentions && item.activeMentions.length > 0 && (
-                  <div className="pt-3 border-t border-slate-200/70 dark:border-slate-800/70 space-y-2">
-                    <div className="text-xs font-semibold text-violet-700 dark:text-violet-400">
+                  <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+                    <div className="text-xs font-semibold sem-text-violet">
                       منشن‌های بی‌پاسخ در کامنت ({item.activeMentions.length})
                     </div>
                     <ul className="space-y-1.5">
                       {item.activeMentions.map((m, idx) => (
                         <li
                           key={`${m.mentioned.id}-${m.at}-${idx}`}
-                          className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300"
+                          className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]"
                         >
                           <div className="min-w-0">
-                            <span className="font-medium text-slate-900 dark:text-slate-100">
+                            <span className="font-medium text-[var(--text-primary)]">
                               {m.mentioned.displayName}
                             </span>
                             {m.mentionedBy && <span> توسط {m.mentionedBy.displayName}</span>}
-                            <span className="text-slate-400 dark:text-slate-500">
+                            <span className="text-[var(--text-muted)]">
                               {' '}
                               (
                               {m.source === 'pull_request' && m.prNumber
@@ -401,7 +401,7 @@ export function ItemDetailDrawer({
                               )
                             </span>
                           </div>
-                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                          <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">
                             {formatRelativePersianTime(m.at)}
                           </span>
                         </li>
@@ -412,18 +412,18 @@ export function ItemDetailDrawer({
               </div>
 
               {(item.externalWaitingOn ?? []).length > 0 && (
-                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
                   <div className="space-y-1">
-                    <h3 className="text-xs font-semibold text-indigo-700 dark:text-indigo-400 inline-flex items-center gap-1.5">
+                    <h3 className="text-xs font-semibold sem-text-violet inline-flex items-center gap-1.5">
                       <Link2 className="w-3.5 h-3.5" />
                       <span>وابسته به اقدام در موارد دیگر ({item.externalWaitingOn!.length})</span>
                     </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
+                    <p className="text-xs text-[var(--text-muted)] leading-5">
                       تکمیل این مورد منتظر انجام پیش‌نیازها توسط افراد زیر در ایشوها یا Pull Requestهای دیگر است.
                     </p>
                   </div>
 
-                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                  <ul className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
                     {item.externalWaitingOn!.map((ext) => {
                       const extMeta = PENDING_KIND_META[ext.pendingKind];
                       const targetRef = formatRepoRef(
@@ -448,49 +448,48 @@ export function ItemDetailDrawer({
                             {ext.person ? (
                               <PersonAvatar person={ext.person} size="sm" />
                             ) : (
-                              <span className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400 border border-amber-200/80 dark:border-amber-900/60">
+                              <span className="w-6 h-6 rounded-full shrink-0 inline-flex items-center justify-center sem-amber">
                                 <Users className="w-3.5 h-3.5" />
                               </span>
                             )}
                             <div className="min-w-0 space-y-1">
                               <div className="flex items-center gap-2 flex-wrap">
-                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                                <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
                                   {ext.person ? ext.person.displayName : 'بدون مسئول / Reviewer'}
                                 </span>
                                 <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${extMeta.badgeClass}`}
+                                  className={`px-1.5 py-[1px] rounded-[5px] text-[10.5px] font-medium ${extMeta.badgeClass}`}
                                 >
                                   {extMeta.shortLabel}
                                 </span>
                               </div>
-                              <div className="flex items-center gap-1.5 flex-wrap text-xs text-slate-600 dark:text-slate-300">
+                              <div className="flex items-center gap-1.5 flex-wrap text-xs text-[var(--text-secondary)]">
                                 {targetRef && (
-                                  <span
+                                  <bdi
                                     dir="ltr"
-                                    className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                                    className="font-mono text-[11px] font-medium text-[var(--text-muted)] shrink-0"
                                   >
                                     {targetRef}
-                                  </span>
+                                  </bdi>
                                 )}
                                 <span className="break-words">{ext.targetTitle}</span>
                               </div>
                               {prRef && (
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                                <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
                                   <GitPullRequest className="w-3 h-3 shrink-0" />
                                   {isSafeExternalUrl(ext.prUrl) ? (
                                     <a
                                       href={ext.prUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
-                                      dir="ltr"
-                                      className="font-mono hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                                      className="font-mono hover:text-[var(--accent-primary)] transition-colors"
                                     >
-                                      {prRef}
+                                      <bdi dir="ltr">{prRef}</bdi>
                                     </a>
                                   ) : (
-                                    <span dir="ltr" className="font-mono">
+                                    <bdi dir="ltr" className="font-mono">
                                       {prRef}
-                                    </span>
+                                    </bdi>
                                   )}
                                 </div>
                               )}
@@ -502,7 +501,7 @@ export function ItemDetailDrawer({
                               <button
                                 type="button"
                                 onClick={() => onSelectItemById(ext.targetItemId!)}
-                                className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                                className="px-2 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] rounded-[6px] transition-colors whitespace-nowrap cursor-pointer"
                               >
                                 مشاهده تسک
                               </button>
@@ -512,7 +511,7 @@ export function ItemDetailDrawer({
                                 href={ext.targetUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
                                 aria-label={`باز کردن ${ext.targetTitle} در گیتهاب`}
                               >
                                 <ArrowUpLeft className="w-4 h-4" />
@@ -527,25 +526,25 @@ export function ItemDetailDrawer({
               )}
 
               {(item.blockingItems ?? []).length > 0 && (
-                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                <div className="pt-4 border-t border-[var(--border-subtle)] space-y-2.5">
+                  <h3 className="text-xs font-semibold text-[var(--text-muted)]">
                     ایشوهایی که منتظر این مورد هستند ({item.blockingItems!.length})
                   </h3>
-                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                  <ul className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
                     {item.blockingItems!.map((dep) => {
                       const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
                       return (
                         <li key={dep.id} className="py-2.5 flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2 min-w-0 text-xs">
                             {depRef && (
-                              <span
+                              <bdi
                                 dir="ltr"
-                                className="font-mono font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                                className="font-mono font-medium text-[var(--text-muted)] shrink-0"
                               >
                                 {depRef}
-                              </span>
+                              </bdi>
                             )}
-                            <span className="text-slate-800 dark:text-slate-200 font-medium truncate">
+                            <span className="text-[var(--text-primary)] font-medium truncate">
                               {dep.title}
                             </span>
                           </div>
@@ -554,7 +553,7 @@ export function ItemDetailDrawer({
                               <button
                                 type="button"
                                 onClick={() => onSelectItemById(dep.id)}
-                                className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                                className="px-2 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] rounded-[6px] transition-colors whitespace-nowrap cursor-pointer"
                               >
                                 مشاهده تسک
                               </button>
@@ -564,7 +563,7 @@ export function ItemDetailDrawer({
                                 href={dep.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
                                 aria-label={`باز کردن ${dep.title} در گیتهاب`}
                               >
                                 <ArrowUpLeft className="w-4 h-4" />
@@ -579,12 +578,12 @@ export function ItemDetailDrawer({
               )}
 
               {item.requestersWaiting.length > 0 && (
-                <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+                  <h3 className="text-xs font-semibold text-[var(--text-muted)]">
                     چه کسی منتظر انجام این مورد است؟
                   </h3>
                   {item.requesterContext && (
-                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-5">
+                    <p className="text-xs text-[var(--text-secondary)] leading-5">
                       {item.requesterContext}
                     </p>
                   )}
@@ -593,12 +592,12 @@ export function ItemDetailDrawer({
                       <li key={person.id} className="flex items-center gap-2.5 min-w-0">
                         <PersonAvatar person={person} size="sm" />
                         <div className="min-w-0">
-                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                          <div className="text-[13.5px] font-medium text-[var(--text-primary)] truncate">
                             {person.displayName}
                           </div>
                           {person.handle && (
-                            <div dir="ltr" className="font-mono text-xs text-slate-500">
-                              {person.handle}
+                            <div className="font-mono text-[11.5px] text-[var(--text-muted)]">
+                              <bdi dir="ltr">{person.handle}</bdi>
                             </div>
                           )}
                         </div>
@@ -608,25 +607,25 @@ export function ItemDetailDrawer({
                 </div>
               )}
 
-              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
+                  <h3 className="text-xs font-semibold text-[var(--text-muted)] inline-flex items-center gap-1.5">
                     <ListChecks className="w-3.5 h-3.5" />
                     <span>پیش‌نیازهای انجام تسک ({(item.prerequisites ?? []).length})</span>
                   </h3>
                   {(item.prerequisites ?? []).some((p) => p.fromCodeReview) && (
-                    <span className="text-[11px] font-medium text-violet-700 dark:text-violet-400">
+                    <span className="text-[11px] font-medium sem-text-violet">
                       شامل وابستگی از کد ریویو
                     </span>
                   )}
                 </div>
 
                 {(item.prerequisites ?? []).length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
+                  <p className="text-xs text-[var(--text-muted)] leading-5">
                     پیش‌نیازی در توضیحات ایشو، Pull Request، کامنت‌ها یا کد ریویو برای این تسک ثبت نشده است.
                   </p>
                 ) : (
-                  <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800">
+                  <ul className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
                     {(item.prerequisites ?? []).map((prereq) => {
                       const isDone = prereq.status === 'done';
                       const isOpen = prereq.status === 'open';
@@ -643,52 +642,46 @@ export function ItemDetailDrawer({
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex items-start gap-2 min-w-0">
                               {isDone ? (
-                                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                                <CheckCircle2 className="w-4 h-4 sem-text-emerald shrink-0 mt-0.5" />
                               ) : isOpen ? (
-                                <CircleAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                <CircleAlert className="w-4 h-4 sem-text-amber shrink-0 mt-0.5" />
                               ) : (
-                                <Circle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-1" />
+                                <Circle className="w-3.5 h-3.5 text-[var(--text-faint)] shrink-0 mt-1" />
                               )}
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 flex-wrap text-sm">
+                                <div className="flex items-center gap-1.5 flex-wrap text-[13.5px]">
                                   {refLabel && (
-                                    <span
+                                    <bdi
                                       dir="ltr"
-                                      className="font-mono text-xs font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                                      className="font-mono text-xs font-medium text-[var(--text-muted)] shrink-0"
                                     >
                                       {refLabel}
-                                    </span>
+                                    </bdi>
                                   )}
                                   <span
                                     className={`font-medium break-words ${
                                       isDone
-                                        ? 'text-slate-400 dark:text-slate-500 line-through'
-                                        : 'text-slate-900 dark:text-slate-100'
+                                        ? 'text-[var(--text-muted)] line-through'
+                                        : 'text-[var(--text-primary)]'
                                     }`}
                                   >
                                     {prereq.label}
                                   </span>
                                 </div>
-                                <div className="mt-1 flex items-center gap-2 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+                                <div className="mt-1 flex items-center gap-2 flex-wrap text-[11px] text-[var(--text-muted)]">
                                   <span
                                     className={
                                       isDone
-                                        ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                        ? 'sem-text-emerald font-medium'
                                         : isOpen
-                                          ? 'text-amber-700 dark:text-amber-400 font-medium'
-                                          : 'text-slate-500 dark:text-slate-400'
+                                          ? 'sem-text-amber font-medium'
+                                          : 'text-[var(--text-muted)]'
                                     }
                                   >
                                     {isDone ? 'انجام شده' : isOpen ? 'باز (پیش‌نیاز فعال)' : 'ثبت‌شده در متن'}
                                   </span>
                                   <span aria-hidden="true">·</span>
-                                  <span
-                                    className={
-                                      prereq.fromCodeReview
-                                        ? 'text-violet-700 dark:text-violet-400 font-medium'
-                                        : ''
-                                    }
-                                  >
+                                  <span className={prereq.fromCodeReview ? 'sem-text-violet font-medium' : ''}>
                                     {formatPrerequisiteSource(prereq.source, prereq.sourcePrNumber)}
                                   </span>
                                   {prereq.notedBy && (
@@ -706,7 +699,7 @@ export function ItemDetailDrawer({
                                   {isOpen && prereq.waitingOn && prereq.waitingOn.length > 0 && (
                                     <>
                                       <span aria-hidden="true">·</span>
-                                      <span className="text-indigo-700 dark:text-indigo-400 font-medium">
+                                      <span className="sem-text-violet font-medium">
                                         منتظر {prereq.waitingOn.map((p) => p.displayName).join('، ')}
                                       </span>
                                     </>
@@ -720,7 +713,7 @@ export function ItemDetailDrawer({
                                 <button
                                   type="button"
                                   onClick={() => onSelectItemById(prereq.linkedItemId!)}
-                                  className="px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                                  className="px-2 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] rounded-[6px] transition-colors whitespace-nowrap cursor-pointer"
                                 >
                                   مشاهده تسک
                                 </button>
@@ -730,7 +723,7 @@ export function ItemDetailDrawer({
                                   href={prereq.refUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400"
+                                  className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
                                   aria-label={`باز کردن پیش‌نیاز ${prereq.label} در گیتهاب`}
                                 >
                                   <ArrowUpLeft className="w-4 h-4" />
@@ -745,34 +738,34 @@ export function ItemDetailDrawer({
                 )}
               </div>
 
-              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-4 text-sm">
+              <div className="pt-4 border-t border-[var(--border-subtle)] grid grid-cols-2 gap-4 text-[13.5px]">
                 <div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">وضعیت در پروژه</div>
-                  <div className="font-medium text-slate-900 dark:text-slate-100">
+                  <div className="text-xs text-[var(--text-muted)] mb-1">وضعیت در پروژه</div>
+                  <div className="font-medium text-[var(--text-primary)]">
                     {item.projectStatus || 'تعریف‌نشده'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">آخرین تغییر</div>
-                  <div className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-slate-400" />
+                  <div className="text-xs text-[var(--text-muted)] mb-1">آخرین تغییر</div>
+                  <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-[var(--text-muted)]" />
                     <span>{formatRelativePersianTime(item.waitingSince)}</span>
                   </div>
                 </div>
                 {item.priority && (
                   <div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">اولویت</div>
-                    <div className="font-medium text-slate-900 dark:text-slate-100">
-                      {item.priority}
+                    <div className="text-xs text-[var(--text-muted)] mb-1">اولویت</div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      <bdi dir="ltr">{item.priority}</bdi>
                     </div>
                   </div>
                 )}
                 {item.assignees.length > 0 && (
                   <div className="col-span-2">
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">مسئولان ایشو (Assignees)</div>
+                    <div className="text-xs text-[var(--text-muted)] mb-1.5">مسئولان ایشو (Assignees)</div>
                     <div className="flex items-center gap-3 flex-wrap">
                       {item.assignees.map((assignee) => (
-                        <div key={assignee.id} className="flex items-center gap-1.5 text-xs text-slate-800 dark:text-slate-200">
+                        <div key={assignee.id} className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
                           <PersonAvatar person={assignee} size="xs" />
                           <span>{assignee.displayName}</span>
                         </div>
@@ -782,16 +775,16 @@ export function ItemDetailDrawer({
                 )}
                 {item.labels.length > 0 && (
                   <div className="col-span-2">
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">برچسب‌ها</div>
-                    <div className="flex items-center gap-2 flex-wrap text-xs text-slate-700 dark:text-slate-300">
+                    <div className="text-xs text-[var(--text-muted)] mb-1">برچسب‌ها</div>
+                    <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--text-secondary)]">
                       {item.labels.map((label, idx) => (
                         <span key={label.name} className="inline-flex items-center gap-1.5">
                           {idx > 0 && (
-                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                            <span aria-hidden="true" className="text-[var(--text-faint)]">
                               ·
                             </span>
                           )}
-                          <span>{label.name}</span>
+                          <bdi dir="auto">{label.name}</bdi>
                         </span>
                       ))}
                     </div>
@@ -799,16 +792,16 @@ export function ItemDetailDrawer({
                 )}
               </div>
 
-              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
                   Pull Requestهای مرتبط ({item.linkedPrs.length})
                 </h3>
                 {item.linkedPrs.length === 0 ? (
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                  <p className="text-[13.5px] text-[var(--text-muted)]">
                     هنوز Pull Request متصلی برای این ایشو ثبت نشده است.
                   </p>
                 ) : (
-                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-b border-slate-200 dark:border-slate-800">
+                  <div className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
                     {item.linkedPrs.map((pr) => {
                       const requestedReviewerIds = new Set(pr.requestedReviewers.map((r) => r.id));
                       const visibleReviews = pr.reviews.filter(
@@ -818,14 +811,14 @@ export function ItemDetailDrawer({
                         <div key={pr.id} className="py-3.5 space-y-2">
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-                                <GitPullRequest className="w-4 h-4 text-slate-500 shrink-0" />
-                                <span dir="ltr" className="font-mono text-xs text-slate-500 tabular-nums shrink-0">
+                              <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--text-primary)]">
+                                <GitPullRequest className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                                <bdi dir="ltr" className="font-mono text-xs text-[var(--text-muted)] tabular-nums shrink-0">
                                   {formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request')}
-                                </span>
+                                </bdi>
                                 <span className="truncate">{pr.title}</span>
                               </div>
-                              <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 dark:text-slate-400 mt-1">
+                              <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--text-muted)] mt-1">
                                 <span>{pr.isDraft ? 'پیش‌نویس (Draft)' : pr.state}</span>
                                 {pr.author && (
                                   <>
@@ -836,7 +829,7 @@ export function ItemDetailDrawer({
                                 {pr.linkSource === 'description' && (
                                   <>
                                     <span aria-hidden="true">·</span>
-                                    <span className="text-blue-600 dark:text-blue-400 font-medium">
+                                    <span className="text-[var(--accent-primary)] font-medium">
                                       متصل‌شده از توضیحات
                                     </span>
                                   </>
@@ -848,7 +841,7 @@ export function ItemDetailDrawer({
                                 href={pr.url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 shrink-0"
+                                className="p-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] shrink-0"
                                 aria-label={`باز کردن PR #${pr.number}`}
                               >
                                 <ArrowUpLeft className="w-4 h-4" />
@@ -857,7 +850,7 @@ export function ItemDetailDrawer({
                           </div>
 
                           {pr.requestedReviewers.length > 0 && (
-                            <div className="text-xs text-amber-700 dark:text-amber-400">
+                            <div className="text-xs sem-text-amber">
                               در انتظار ریویو از:{' '}
                               {pr.requestedReviewers.map((r) => r.displayName).join('، ')}
                             </div>
@@ -872,7 +865,7 @@ export function ItemDetailDrawer({
                                     key={`${pr.id}-rev-${i}`}
                                     className="flex items-center justify-between text-xs"
                                   >
-                                    <span className="text-slate-700 dark:text-slate-300">
+                                    <span className="text-[var(--text-secondary)]">
                                       {rev.reviewer?.displayName || 'کاربر'}
                                     </span>
                                     <span className={`font-medium inline-flex items-center gap-1 ${st.colorClass}`}>

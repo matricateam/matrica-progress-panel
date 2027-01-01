@@ -1,12 +1,13 @@
 import { ArrowUpLeft, CheckCircle2, ChevronDown, FolderGit2 } from 'lucide-react';
 import type { PersonInfo, ProjectRepo, TrackedItem } from '../types';
-import { formatRepoRef, isSafeExternalUrl } from '../utils/formatters';
+import { formatRepoRef, isSafeExternalUrl, resolveShortRepoName } from '../utils/formatters';
 import type { DensityMode } from '../utils/itemMeta';
 import { IssueCardRow, type PrChipLink } from './IssueCardRow';
 import { PersonAvatar } from './PersonAvatar';
 
 interface RepoMatrixViewProps {
   repositories: ProjectRepo[];
+  shortRepoNames: Map<string, string>;
   items: TrackedItem[];
   density: DensityMode;
   collapsedGroups: Set<string>;
@@ -18,6 +19,7 @@ interface RepoMatrixViewProps {
 
 export function RepoMatrixView({
   repositories,
+  shortRepoNames,
   items,
   density,
   collapsedGroups,
@@ -34,7 +36,7 @@ export function RepoMatrixView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {repositories.map((repo) => {
         const repoItems = itemsByRepo.get(repo.id) || [];
         const groupId = `repo:${repo.id}`;
@@ -42,24 +44,25 @@ export function RepoMatrixView({
         const totalRepoItems = repo.pendingCount + repo.backlogCount + repo.completedCount;
         const pct =
           totalRepoItems > 0 ? Math.round((repo.completedCount / totalRepoItems) * 100) : 0;
+        const shortLabel = resolveShortRepoName(repo.name, shortRepoNames);
 
         return (
           <section
             key={repo.id}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+            className="mp-panel rounded-[12px] overflow-hidden"
           >
             <div
-              className={`px-4 sm:px-5 py-3.5 bg-slate-50/70 dark:bg-slate-900/60 flex items-center justify-between gap-4 flex-wrap ${
-                !isCollapsed ? 'border-b border-slate-200 dark:border-slate-800' : ''
+              className={`px-4 sm:px-5 py-3 bg-[var(--surface-elevated)]/70 flex items-center justify-between gap-4 flex-wrap ${
+                !isCollapsed ? 'border-b border-[var(--border-subtle)]' : ''
               }`}
             >
-              <div className="min-w-0 flex items-center gap-3 flex-1">
+              <div className="min-w-0 flex items-center gap-2.5 flex-1">
                 <button
                   type="button"
                   onClick={() => onToggleGroup(groupId)}
                   aria-expanded={!isCollapsed}
                   aria-label={isCollapsed ? `باز کردن ریپو ${repo.name}` : `بستن ریپو ${repo.name}`}
-                  className="p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                  className="p-1 -ms-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer shrink-0"
                 >
                   <ChevronDown
                     className={`w-4 h-4 transition-transform duration-150 ${
@@ -67,57 +70,64 @@ export function RepoMatrixView({
                     }`}
                   />
                 </button>
-                <FolderGit2 className="w-5 h-5 text-slate-500 dark:text-slate-400 shrink-0" />
+                <FolderGit2 className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2.5 flex-wrap">
+                  <div className="flex items-baseline gap-2.5 flex-wrap">
                     <h2
-                      dir="ltr"
                       title={repo.name}
-                      className="text-sm sm:text-base font-semibold font-mono text-slate-900 dark:text-slate-100 truncate max-w-full"
+                      className="text-[15.5px] font-[650] font-mono text-[var(--text-primary)] truncate max-w-full"
                     >
-                      {repo.name}
+                      <bdi dir="ltr">{shortLabel}</bdi>
                     </h2>
+                    {shortLabel.toLowerCase() !== repo.name.toLowerCase() && (
+                      <bdi
+                        dir="ltr"
+                        className="hidden sm:inline font-mono text-[11px] text-[var(--text-faint)] truncate"
+                      >
+                        {repo.name}
+                      </bdi>
+                    )}
                     {repo.primaryLanguage && (
-                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                      <span className="text-[11.5px] text-[var(--text-muted)]">
                         {repo.primaryLanguage.name}
                       </span>
                     )}
                     {totalRepoItems > 0 && (
-                      <span
+                      <bdi
                         dir="ltr"
-                        className="font-mono text-[11px] tabular-nums text-emerald-700 dark:text-emerald-400 font-medium"
+                        className="font-mono text-[11.5px] tabular-nums sem-text-emerald font-medium"
                       >
                         {pct}% ({repo.completedCount}/{totalRepoItems})
-                      </span>
+                      </bdi>
                     )}
                   </div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums flex-wrap">
-                    <span>{repo.pendingCount} مورد فعال</span>
+                  <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] mt-0.5 tabular-nums flex-wrap">
+                    <span className="text-[var(--text-secondary)]">{repo.pendingCount} فعال</span>
                     {repo.reviewCount > 0 && (
                       <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-amber-700 dark:text-amber-400 font-medium">
-                          {repo.reviewCount} Code Review
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">·</span>
+                        <span className="sem-text-amber font-medium">
+                          {repo.reviewCount} <bdi dir="ltr">Code Review</bdi>
                         </span>
                       </>
                     )}
                     {repo.implementationCount > 0 && (
                       <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-blue-700 dark:text-blue-400 font-medium">
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">·</span>
+                        <span className="text-[var(--text-secondary)]">
                           {repo.implementationCount} پیاده‌سازی
                         </span>
                       </>
                     )}
                     {repo.backlogCount > 0 && (
                       <>
-                        <span aria-hidden="true">·</span>
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">·</span>
                         <span>{repo.backlogCount} بک‌لاگ/مسدود</span>
                       </>
                     )}
                     {repo.completedCount > 0 && (
                       <>
-                        <span aria-hidden="true">·</span>
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">·</span>
                         <span>{repo.completedCount} انجام‌شده</span>
                       </>
                     )}
@@ -125,11 +135,11 @@ export function RepoMatrixView({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => onSelectRepo(repo.id)}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap cursor-pointer"
+                  className="px-2.5 py-1 rounded-[7px] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border border-transparent hover:border-[var(--border-subtle)] transition-colors duration-150 whitespace-nowrap cursor-pointer"
                 >
                   فیلتر روی این ریپو
                 </button>
@@ -139,7 +149,7 @@ export function RepoMatrixView({
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label={`باز کردن ریپازیتوری ${repo.name} در گیتهاب`}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
+                    className="p-1.5 rounded-[7px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--surface-hover)] transition-colors duration-150"
                   >
                     <ArrowUpLeft className="w-4 h-4" />
                   </a>
@@ -149,12 +159,12 @@ export function RepoMatrixView({
 
             {!isCollapsed &&
               (repoItems.length === 0 ? (
-                <div className="px-5 py-6 flex items-center gap-2.5 text-sm text-slate-500 dark:text-slate-400">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <div className="px-5 py-5 flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+                  <CheckCircle2 className="w-4 h-4 sem-text-emerald shrink-0" />
                   <span>در حال حاضر هیچ مورد در انتظاری مطابق فیلتر فعلی در این ریپازیتوری وجود ندارد.</span>
                 </div>
               ) : (
-                <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                <ul className="divide-y divide-[var(--border-subtle)]">
                   {repoItems.map((item) => {
                     const openPr =
                       item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
@@ -168,6 +178,7 @@ export function RepoMatrixView({
                                 item.repoName,
                                 openPr.number,
                                 'pull_request',
+                                shortRepoNames,
                               ),
                               url: openPr.url,
                               title: openPr.title,
@@ -190,15 +201,15 @@ export function RepoMatrixView({
                           {item.waitingOn.slice(0, 2).map((person) => (
                             <div key={person.id} className="flex items-center gap-1.5">
                               <PersonAvatar person={person} size="xs" />
-                              <span className="text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                              <span className="text-[12px] font-medium text-[var(--text-secondary)] whitespace-nowrap">
                                 {person.displayName}
                               </span>
                             </div>
                           ))}
                           {item.waitingOn.length > 2 && (
-                            <span className="font-mono text-xs text-slate-500 tabular-nums">
+                            <bdi dir="ltr" className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                               +{item.waitingOn.length - 2}
-                            </span>
+                            </bdi>
                           )}
                         </div>
                       ) : item.pendingKind === 'waiting_on_external' &&
@@ -210,19 +221,19 @@ export function RepoMatrixView({
                           {uniqueExtPeople.slice(0, 2).map((person) => (
                             <div key={person.id} className="flex items-center gap-1.5">
                               <PersonAvatar person={person} size="xs" />
-                              <span className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                              <span className="text-[12px] font-medium sem-text-violet whitespace-nowrap">
                                 {person.displayName}
                               </span>
                             </div>
                           ))}
                           {uniqueExtPeople.length > 2 && (
-                            <span className="font-mono text-xs text-indigo-600 dark:text-indigo-400 tabular-nums">
+                            <bdi dir="ltr" className="font-mono text-xs sem-text-violet tabular-nums">
                               +{uniqueExtPeople.length - 2}
-                            </span>
+                            </bdi>
                           )}
                         </div>
                       ) : (
-                        <span className="text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                        <span className="text-[12px] text-[var(--text-muted)] whitespace-nowrap">
                           {item.pendingKind === 'backlog'
                             ? 'بک‌لاگ'
                             : item.pendingKind === 'blocked'
@@ -238,6 +249,8 @@ export function RepoMatrixView({
                         key={item.id}
                         item={item}
                         prLinks={prLinks}
+                        shortRepoNames={shortRepoNames}
+                        hideRepoInMeta
                         density={density}
                         endAccessory={endAccessory}
                         onSelectItem={onSelectItem}

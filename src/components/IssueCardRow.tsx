@@ -5,6 +5,7 @@ import {
   PENDING_KIND_META,
   formatRelativePersianTime,
   isSafeExternalUrl,
+  resolveShortRepoName,
 } from '../utils/formatters';
 import {
   extractItemMeta,
@@ -30,32 +31,50 @@ interface IssueCardRowProps {
   endAccessory?: ReactNode;
   density: DensityMode;
   highlightPersonId?: string | null;
+  shortRepoNames?: Map<string, string>;
+  hideRepoInMeta?: boolean;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
 }
 
-export function PriorityChips({ item }: { item: TrackedItem }) {
+export function PriorityChips({
+  item,
+  inline = false,
+}: {
+  item: TrackedItem;
+  inline?: boolean;
+}) {
   const { priority, isBug } = extractItemMeta(item);
   if (!priority && !isBug) return null;
 
   return (
     <>
       {priority && (
-        <span
+        <bdi
           dir="ltr"
-          className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold leading-none shrink-0 ${
+          className={`inline-flex items-center font-mono leading-none shrink-0 tabular-nums ${
             priority === 'P0'
-              ? 'bg-rose-600 text-white dark:bg-rose-500'
+              ? 'px-1.5 py-[3px] rounded-[5px] text-[10.5px] font-bold sem-coral-solid'
               : priority === 'P1'
-                ? 'bg-orange-100 text-orange-800 ring-1 ring-inset ring-orange-600/20 dark:bg-orange-500/20 dark:text-orange-300 dark:ring-orange-400/25'
-                : 'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-500/20 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700'
+                ? inline
+                  ? 'text-[11.5px] font-semibold sem-text-amber'
+                  : 'px-1.5 py-[2px] rounded-[5px] text-[10.5px] font-semibold sem-amber'
+                : inline
+                  ? 'text-[11.5px] font-medium text-[var(--text-muted)]'
+                  : 'px-1.5 py-[2px] rounded-[5px] text-[10.5px] font-medium sem-neutral'
           }`}
         >
           {priority}
-        </span>
+        </bdi>
       )}
       {isBug && (
-        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none shrink-0 bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25">
+        <span
+          className={
+            inline
+              ? 'text-[11.5px] font-medium sem-text-coral shrink-0'
+              : 'inline-flex items-center px-1.5 py-[2px] rounded-[5px] text-[10.5px] font-medium leading-none shrink-0 sem-coral'
+          }
+        >
           باگ
         </span>
       )}
@@ -73,6 +92,8 @@ export function IssueCardRow({
   endAccessory,
   density,
   highlightPersonId,
+  shortRepoNames,
+  hideRepoInMeta = false,
   onSelectItem,
   onSelectItemById,
 }: IssueCardRowProps) {
@@ -80,7 +101,10 @@ export function IssueCardRow({
   const meta = PENDING_KIND_META[resolvedKind];
   const resolvedSince = waitingSince || item.waitingSince;
   const sla = getSlaBadgeInfo(resolvedSince, item.pendingCategory, resolvedKind);
+  const { priority, isBug } = extractItemMeta(item);
   const isCompact = density === 'compact';
+  const isCritical = priority === 'P0' || resolvedKind === 'blocked';
+  const displayRepo = resolveShortRepoName(item.repoName, shortRepoNames);
 
   const handleArticleClick = (e: React.MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement | null;
@@ -88,69 +112,122 @@ export function IssueCardRow({
     onSelectItem(item);
   };
 
+  const refText =
+    item.number !== null
+      ? item.kind === 'pull_request'
+        ? `PR #${item.number}`
+        : `#${item.number}`
+      : null;
+
   return (
     <li>
       <article
         onClick={handleArticleClick}
         className={`group px-4 sm:px-5 ${
-          isCompact ? 'py-2.5' : 'py-3.5'
-        } flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-4 hover:bg-slate-50/90 dark:hover:bg-slate-800/40 transition-colors cursor-pointer`}
+          isCompact ? 'py-2' : 'py-3'
+        } flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 transition-colors duration-150 cursor-pointer hover:bg-[var(--surface-hover)]/65 ${
+          isCritical ? 'bg-[var(--sem-coral-bg)]/35' : ''
+        }`}
       >
-        <div className="min-w-0 flex-1 space-y-1.5">
-          {/* Tier 1: Status pill, priority/type chips, bold title button, issue #number */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <span
-              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold leading-4 whitespace-nowrap shrink-0 ${meta.badgeClass}`}
-              title={meta.description}
-            >
-              {meta.shortLabel}
-              {extraShortLabels.length > 0 ? ` + ${extraShortLabels.join('، ')}` : ''}
-            </span>
+        {/* Main Reading Column */}
+        <div className="min-w-0 flex-1 space-y-1">
+          {/* Primary Row: Urgent marker (only P0) + Issue Title + Required Action */}
+          <div className="flex items-start sm:items-baseline justify-between sm:justify-start gap-2 flex-wrap">
+            <div className="flex items-baseline gap-2 flex-wrap min-w-0">
+              {priority === 'P0' && (
+                <bdi
+                  dir="ltr"
+                  className="inline-flex items-center px-1.5 py-[2.5px] rounded-[5px] text-[10px] font-mono font-bold leading-none shrink-0 sem-coral-solid translate-y-[-1px]"
+                >
+                  P0
+                </bdi>
+              )}
 
-            <PriorityChips item={item} />
-
-            <button
-              type="button"
-              onClick={() => onSelectItem(item)}
-              className="text-right text-sm font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors break-words focus-visible:outline-none focus-visible:underline cursor-pointer"
-            >
-              {item.title}
-            </button>
-
-            {item.number !== null && (
-              <span
-                dir="ltr"
-                className="font-mono text-xs text-slate-400 dark:text-slate-500 tabular-nums shrink-0"
+              <button
+                type="button"
+                onClick={() => onSelectItem(item)}
+                className={`text-start ${
+                  isCompact ? 'text-[13.5px]' : 'text-[14.5px]'
+                } font-[550] leading-[1.55] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] transition-colors duration-150 break-words focus-visible:outline-none focus-visible:underline cursor-pointer`}
               >
-                {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
+                {item.title}
+              </button>
+
+              <span
+                className={`inline-flex items-center px-1.5 py-[1.5px] rounded-[5px] text-[11px] font-medium leading-4 whitespace-nowrap shrink-0 ${meta.badgeClass}`}
+                title={meta.description}
+              >
+                {meta.shortLabel}
+                {extraShortLabels.length > 0 ? ` + ${extraShortLabels.join('، ')}` : ''}
               </span>
+            </div>
+          </div>
+
+          {/* Secondary Row: Quiet unboxed metadata separated by typographic dots */}
+          <div className="flex items-center gap-x-2 gap-y-0.5 flex-wrap text-[12px] text-[var(--text-muted)] leading-5">
+            {(!hideRepoInMeta || refText) && (
+              <bdi
+                dir="ltr"
+                title={item.repoName}
+                className="font-mono text-[11.5px] text-[var(--text-secondary)] tabular-nums shrink-0"
+              >
+                {!hideRepoInMeta ? displayRepo : ''}
+                {!hideRepoInMeta && refText ? ' ' : ''}
+                {refText}
+              </bdi>
+            )}
+
+            {priority && priority !== 'P0' && (
+              <>
+                <span aria-hidden="true" className="text-[var(--text-faint)]">
+                  ·
+                </span>
+                <bdi
+                  dir="ltr"
+                  className={`font-mono text-[11px] font-semibold ${
+                    priority === 'P1' ? 'sem-text-amber' : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  {priority}
+                </bdi>
+              </>
+            )}
+
+            {isBug && (
+              <>
+                <span aria-hidden="true" className="text-[var(--text-faint)]">
+                  ·
+                </span>
+                <span className="text-[11.5px] font-medium sem-text-coral">باگ</span>
+              </>
+            )}
+
+            {metadataRow && (
+              <>
+                {(!hideRepoInMeta || refText || (priority && priority !== 'P0') || isBug) && (
+                  <span aria-hidden="true" className="text-[var(--text-faint)]">
+                    ·
+                  </span>
+                )}
+                {metadataRow}
+              </>
             )}
           </div>
 
-          {/* Tier 2: Concise metadata row */}
-          {metadataRow && (
-            <div
-              className={`flex items-center gap-2 flex-wrap text-xs text-slate-500 dark:text-slate-400 ${
-                isCompact ? 'leading-4' : 'leading-5'
-              }`}
-            >
-              {metadataRow}
-            </div>
-          )}
-
-          {/* Tier 3: Collapsible dependencies strip (only when present, hidden in compact unless user expands) */}
+          {/* Supporting Row: Progressive disclosure dependencies strip */}
           {!isCompact && (
             <IssueDependenciesStrip
               item={item}
               highlightPersonId={highlightPersonId}
+              shortRepoNames={shortRepoNames}
               onSelectItemById={onSelectItemById}
             />
           )}
         </div>
 
-        {/* End cluster: Optional actor/accessory, PR link chip, SLA wait-time badge, GitHub link */}
-        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0 pt-0.5">
-          <div className="flex items-center gap-2 flex-wrap">
+        {/* Aligned End Action & Timing Cluster */}
+        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+          <div className="flex items-center gap-2.5 flex-wrap">
             {endAccessory}
 
             {prLinks.length > 0 && item.kind !== 'pull_request' && (
@@ -162,27 +239,27 @@ export function IssueCardRow({
                       href={pr.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] bg-slate-100/90 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-blue-950/60 dark:hover:text-blue-300 ring-1 ring-inset ring-slate-200/80 dark:ring-slate-700 transition-colors tabular-nums whitespace-nowrap"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] font-mono text-[11.5px] text-[var(--text-secondary)] bg-[var(--surface-elevated)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] border border-[var(--border-subtle)] transition-colors duration-150 tabular-nums whitespace-nowrap"
                       title={pr.title}
                     >
-                      <GitPullRequest className="w-3 h-3 shrink-0" />
-                      <span dir="ltr">{pr.label}</span>
+                      <GitPullRequest className="w-3 h-3 shrink-0 opacity-75" />
+                      <bdi dir="ltr">{pr.label}</bdi>
                     </a>
                   ) : (
                     <span
                       key={pr.key}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] bg-slate-100/90 dark:bg-slate-800 text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] font-mono text-[11.5px] text-[var(--text-muted)] bg-[var(--surface-elevated)] border border-[var(--border-subtle)] tabular-nums whitespace-nowrap"
                       title={pr.title}
                     >
-                      <GitPullRequest className="w-3 h-3 shrink-0" />
-                      <span dir="ltr">{pr.label}</span>
+                      <GitPullRequest className="w-3 h-3 shrink-0 opacity-70" />
+                      <bdi dir="ltr">{pr.label}</bdi>
                     </span>
                   ),
                 )}
                 {prLinks.length > (isCompact ? 1 : 2) && (
-                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  <bdi dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                     +{prLinks.length - (isCompact ? 1 : 2)}
-                  </span>
+                  </bdi>
                 )}
               </div>
             )}
@@ -190,15 +267,19 @@ export function IssueCardRow({
 
           <div className="flex items-center gap-1.5 shrink-0">
             <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] tabular-nums whitespace-nowrap ${sla.badgeClass}`}
+              className={`inline-flex items-center justify-end gap-1 font-mono text-[11.5px] tabular-nums whitespace-nowrap ${
+                sla.tier === 'urgent'
+                  ? `px-1.5 py-[2px] rounded-[5px] ${sla.badgeClass}`
+                  : `min-w-[44px] ${sla.badgeClass}`
+              }`}
               title={`${sla.label} · ${formatRelativePersianTime(resolvedSince)}`}
             >
               {sla.tier === 'urgent' ? (
                 <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
               ) : (
-                <Clock className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                <Clock className="w-3 h-3 shrink-0 opacity-65" aria-hidden="true" />
               )}
-              <span dir="ltr">{sla.durationText}</span>
+              <bdi dir="ltr">{sla.durationText}</bdi>
             </span>
 
             {isSafeExternalUrl(item.url) && (
@@ -207,9 +288,10 @@ export function IssueCardRow({
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label={`باز کردن ${item.title} در گیتهاب`}
-                className="p-1.5 rounded-md text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title="باز کردن در گیتهاب"
+                className="p-1.5 rounded-[6px] text-[var(--text-faint)] group-hover:text-[var(--text-secondary)] hover:!text-[var(--accent-primary)] hover:bg-[var(--surface-elevated)] transition-colors duration-150"
               >
-                <ArrowUpLeft className="w-4 h-4" />
+                <ArrowUpLeft className="w-3.5 h-3.5" />
               </a>
             )}
           </div>

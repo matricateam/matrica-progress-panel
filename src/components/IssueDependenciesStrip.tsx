@@ -11,6 +11,7 @@ import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
 interface IssueDependenciesStripProps {
   item: TrackedItem;
   highlightPersonId?: string | null;
+  shortRepoNames?: Map<string, string>;
   onSelectItemById?: (itemId: string) => void;
   defaultExpanded?: boolean;
 }
@@ -18,6 +19,7 @@ interface IssueDependenciesStripProps {
 export function IssueDependenciesStrip({
   item,
   highlightPersonId,
+  shortRepoNames,
   onSelectItemById,
   defaultExpanded = false,
 }: IssueDependenciesStripProps) {
@@ -31,7 +33,6 @@ export function IssueDependenciesStrip({
     item.repoName,
   );
 
-  // Deduplicate external target keys so the count accurately reflects unique items depended on
   const uniqueExternalTargets = new Set(
     externalEntries.map(
       (ext) =>
@@ -59,7 +60,7 @@ export function IssueDependenciesStrip({
   }
 
   return (
-    <div className="pt-1">
+    <div className="pt-0.5">
       <button
         type="button"
         onClick={(e) => {
@@ -67,12 +68,12 @@ export function IssueDependenciesStrip({
           setExpanded((prev) => !prev);
         }}
         aria-expanded={expanded}
-        className="inline-flex items-center gap-1.5 px-2 py-0.5 -mr-1 rounded-md text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+        className="inline-flex items-center gap-1.5 px-1.5 py-0.5 -ms-1.5 rounded-[6px] text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-elevated)] transition-colors duration-150 cursor-pointer"
       >
         {dependsOnCount > 0 ? (
-          <Link2 className="w-3 h-3 text-indigo-500 dark:text-indigo-400 shrink-0" />
+          <Link2 className="w-3 h-3 sem-text-violet shrink-0" />
         ) : (
-          <GitBranch className="w-3 h-3 text-slate-400 shrink-0" />
+          <GitBranch className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
         )}
         <span className="tabular-nums">{parts.join(' · ')}</span>
         <ChevronDown
@@ -83,43 +84,51 @@ export function IssueDependenciesStrip({
       {expanded && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-1.5 pr-3 border-r border-slate-200 dark:border-slate-800 space-y-2"
+          className="mt-1.5 ps-3 border-s border-[var(--border-default)] space-y-2"
         >
           <ExternalWaitingTrace
             entries={externalEntries}
             currentRepoName={item.repoName}
             highlightPersonId={highlightPersonId}
+            shortRepoNames={shortRepoNames}
             onSelectItemById={onSelectItemById}
           />
 
           {blockingCount > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1.5 flex-wrap text-[11.5px] text-[var(--text-muted)]">
               <span>مسدودکننده:</span>
               {blockingItems.slice(0, 5).map((dep) => {
-                const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
+                const depRef = formatRepoRef(
+                  dep.repoName,
+                  item.repoName,
+                  dep.number,
+                  dep.kind,
+                  shortRepoNames,
+                );
                 return onSelectItemById ? (
                   <button
                     key={dep.id}
                     type="button"
                     onClick={() => onSelectItemById(dep.id)}
-                    dir="ltr"
-                    className="font-mono text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 underline underline-offset-2 cursor-pointer"
-                    title={dep.title}
+                    className="font-mono text-[var(--text-secondary)] hover:text-[var(--accent-primary)] underline underline-offset-2 cursor-pointer"
+                    title={`${dep.repoName} — ${dep.title}`}
                   >
-                    {depRef || dep.title}
+                    <bdi dir="ltr">{depRef || dep.title}</bdi>
                   </button>
                 ) : (
-                  <span
+                  <bdi
                     key={dep.id}
                     dir="ltr"
-                    className="font-mono text-slate-700 dark:text-slate-300"
+                    className="font-mono text-[var(--text-secondary)]"
                   >
                     {depRef || dep.title}
-                  </span>
+                  </bdi>
                 );
               })}
               {blockingItems.length > 5 && (
-                <span className="font-mono tabular-nums">+{blockingItems.length - 5}</span>
+                <bdi dir="ltr" className="font-mono tabular-nums">
+                  +{blockingItems.length - 5}
+                </bdi>
               )}
             </div>
           )}
@@ -128,6 +137,7 @@ export function IssueDependenciesStrip({
             <TaskPrerequisitesInline
               prerequisites={remainingPrereqs}
               currentRepoName={item.repoName}
+              shortRepoNames={shortRepoNames}
               hideWhenEmpty
               onInspectLinkedItem={onSelectItemById}
             />

@@ -5,6 +5,9 @@
     "": {
       "name": "react-example",
       "dependencies": {
+        "@fontsource-variable/estedad": "^6.0.0",
+        "@fontsource/jetbrains-mono": "^6.0.3",
+        "@fontsource/plus-jakarta-sans": "^6.0.2",
         "@fontsource/vazirmatn": "^6.0.2",
         "@google/genai": "^2.4.0",
         "@tailwindcss/vite": "^4.3.3",
@@ -84,6 +87,12 @@
     "@esbuild/win32-ia32": ["@esbuild/win32-ia32@0.28.2", "", { "os": "win32", "cpu": "ia32" }, "sha512-YmJbfTlvU7Sdn9BB+4PRES4oB6pxgS37MAONj+hBr/cpXS1aBPKXxNnDbu+QCWPj0o9dgyxeq79g6c5P8KeuYA=="],
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.28.2", "", { "os": "win32", "cpu": "x64" }, "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g=="],
+
+    "@fontsource-variable/estedad": ["@fontsource-variable/estedad@6.0.0", "", {}, "sha512-18anEUzCiwiQUEtJQFxDy5yZhb5vuwsZpf1l2lPgCZOZf9bgHYJOv4ptA7KwC5+IAJL0mQWPFEk2dpST64ye/w=="],
+
+    "@fontsource/jetbrains-mono": ["@fontsource/jetbrains-mono@6.0.3", "", {}, "sha512-pHVFLLIaLmmX4iK4V0SMKv5o8t7anVhbqiU/Fyhw91t8EfK5jzJDl+t4eGeOeRqzzMmA/iCE+TVFdj8cSqCWoA=="],
+
+    "@fontsource/plus-jakarta-sans": ["@fontsource/plus-jakarta-sans@6.0.2", "", {}, "sha512-jO57LNShMbPUIOdm1ztLCAm2Go98Pit6J6AvyBHEmdWvsiU1Um0t+HBdk7r3UbUPt7qcstbhlfGZKh52fvyHfw=="],
 
     "@fontsource/vazirmatn": ["@fontsource/vazirmatn@6.0.2", "", {}, "sha512-2UUBVwNFLVmsukM1czl1OhGOyz5DeCicPuLfbWx2rs86dCuk8yi8oaYi/z3wD3B8LGwhA6rvx8GLjcNuKTLQFA=="],
 

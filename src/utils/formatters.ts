@@ -6,103 +6,94 @@ export interface PendingKindMeta {
   textClass: string;
   badgeClass: string;
   description: string;
+  isUrgent?: boolean;
 }
 
 export const PENDING_KIND_META: Record<PendingKind, PendingKindMeta> = {
   code_review: {
     label: 'منتظر Code Review',
     shortLabel: 'Code Review',
-    textClass: 'text-amber-700 dark:text-amber-400',
-    badgeClass:
-      'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/25',
+    textClass: 'sem-text-amber',
+    badgeClass: 'sem-amber',
     description: 'PR آماده بررسی است و منتظر تایید یا نظر ریویوئر است.',
   },
   changes_requested: {
     label: 'نیاز به اصلاح کد',
     shortLabel: 'نیاز به اصلاح',
-    textClass: 'text-rose-700 dark:text-rose-400',
-    badgeClass:
-      'bg-rose-50 text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25',
+    textClass: 'sem-text-coral',
+    badgeClass: 'sem-coral',
     description: 'در Code Review درخواست تغییر ثبت شده و منتظر اصلاح توسعه‌دهنده است.',
+    isUrgent: true,
   },
   commented_awaiting_author: {
     label: 'منتظر اقدام پس از کامنت',
     shortLabel: 'پاسخ به کامنت',
-    textClass: 'text-orange-700 dark:text-orange-400',
-    badgeClass:
-      'bg-orange-50 text-orange-800 ring-1 ring-inset ring-orange-600/20 dark:bg-orange-500/15 dark:text-orange-300 dark:ring-orange-400/25',
+    textClass: 'sem-text-violet',
+    badgeClass: 'sem-violet',
     description: 'ریویوئر روی PR کامنت ثبت کرده و منتظر اقدام بعدی ایجادکننده PR است.',
   },
   mentioned_awaiting_response: {
     label: 'منتظر پاسخ به منشن',
     shortLabel: 'منشن شده',
-    textClass: 'text-violet-700 dark:text-violet-400',
-    badgeClass:
-      'bg-violet-50 text-violet-800 ring-1 ring-inset ring-violet-600/20 dark:bg-violet-500/15 dark:text-violet-300 dark:ring-violet-400/25',
+    textClass: 'sem-text-violet',
+    badgeClass: 'sem-violet',
     description: 'در کامنت ایشو یا PR فردی منشن شده و هنوز پاسخی ثبت نکرده است.',
   },
   implementation: {
     label: 'منتظر پیاده‌سازی',
     shortLabel: 'پیاده‌سازی',
-    textClass: 'text-blue-700 dark:text-blue-400',
-    badgeClass:
-      'bg-blue-50 text-blue-800 ring-1 ring-inset ring-blue-600/20 dark:bg-blue-500/15 dark:text-blue-300 dark:ring-blue-400/25',
+    textClass: 'sem-text-neutral',
+    badgeClass: 'sem-neutral',
     description: 'ایشو به توسعه‌دهنده واگذار شده و هنوز PR آماده بررسی ارسال نشده است.',
   },
   ready_to_merge: {
     label: 'آماده Merge',
     shortLabel: 'آماده Merge',
-    textClass: 'text-emerald-700 dark:text-emerald-400',
-    badgeClass:
-      'bg-emerald-50 text-emerald-800 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/25',
+    textClass: 'sem-text-emerald',
+    badgeClass: 'sem-emerald',
     description: 'PR تایید شده و منتظر Merge نهایی است.',
   },
   waiting_on_external: {
     label: 'منتظر تکمیل پیش‌نیاز',
     shortLabel: 'منتظر پیش‌نیاز',
-    textClass: 'text-indigo-700 dark:text-indigo-400',
-    badgeClass:
-      'bg-indigo-50 text-indigo-800 ring-1 ring-inset ring-indigo-600/20 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-400/25',
+    textClass: 'sem-text-violet',
+    badgeClass: 'sem-violet',
     description: 'تکمیل این ایشو منتظر انجام پیش‌نیازها و اقدام دیگران در ایشوها یا Pull Requestهای دیگر است.',
   },
   unassigned_implementation: {
     label: 'بدون مسئول پیاده‌سازی',
     shortLabel: 'بدون مسئول',
-    textClass: 'text-slate-600 dark:text-slate-400',
-    badgeClass:
-      'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-500/20 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-600/40',
+    textClass: 'sem-text-neutral',
+    badgeClass: 'sem-neutral',
     description: 'ایشو باز است اما هیچ شخصی به آن Assign نشده است.',
   },
   unassigned_review: {
     label: 'نیاز به تعیین Reviewer',
     shortLabel: 'بدون Reviewer',
-    textClass: 'text-amber-800 dark:text-amber-300',
-    badgeClass:
-      'bg-amber-50 text-amber-900 ring-1 ring-inset ring-amber-600/25 dark:bg-amber-500/15 dark:text-amber-200 dark:ring-amber-400/30',
+    textClass: 'sem-text-amber',
+    badgeClass: 'sem-amber',
     description: 'PR باز و آماده بررسی است اما هنوز ریویوئری درخواست نشده است.',
   },
   blocked: {
     label: 'مسدود (Blocked)',
     shortLabel: 'مسدود',
-    textClass: 'text-rose-700 dark:text-rose-400',
-    badgeClass:
-      'bg-rose-50 text-rose-800 ring-1 ring-inset ring-rose-600/20 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25',
+    textClass: 'sem-text-coral',
+    badgeClass: 'sem-coral',
     description: 'این مورد در برد پروژه در وضعیت Blocked قرار دارد.',
+    isUrgent: true,
   },
   backlog: {
     label: 'بک‌لاگ',
     shortLabel: 'بک‌لاگ',
-    textClass: 'text-slate-600 dark:text-slate-400',
-    badgeClass:
-      'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-500/15 dark:bg-slate-800/80 dark:text-slate-400 dark:ring-slate-700',
+    textClass: 'sem-text-neutral',
+    badgeClass: 'sem-neutral',
     description: 'در صف بک‌لاگ قرار دارد و هنوز برای پیاده‌سازی واگذار نشده است.',
   },
   completed: {
     label: 'تکمیل‌شده',
     shortLabel: 'تکمیل‌شده',
-    textClass: 'text-emerald-700 dark:text-emerald-400',
-    badgeClass:
-      'bg-emerald-50/80 text-emerald-700 ring-1 ring-inset ring-emerald-600/15 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/20',
+    textClass: 'sem-text-emerald',
+    badgeClass: 'sem-emerald',
     description: 'ایشو یا PR بسته و تکمیل شده است.',
   },
 };
@@ -160,16 +151,123 @@ export function getWaitingAgeHours(isoDate: string): number {
   return Math.max(0, (Date.now() - ts) / 3_600_000);
 }
 
+/**
+ * Computes concise, unambiguous display labels for repositories by stripping
+ * shared org/project prefixes (e.g. "matrica-dashboard" -> "Dashboard")
+ * only when the shortened labels do not collide.
+ * Full repository names are always preserved for tooltips and detail views.
+ */
+export function buildShortRepoNameMap(
+  repositories: ReadonlyArray<{ id: string; name: string }>,
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (repositories.length === 0) return result;
+
+  // Step 1: Strip owner/ prefix if all repos share or have one
+  const strippedOwner = repositories.map((repo) => {
+    const slashIdx = repo.name.lastIndexOf('/');
+    const base = slashIdx >= 0 ? repo.name.slice(slashIdx + 1) : repo.name;
+    return { id: repo.id, full: repo.name, base };
+  });
+
+  // Step 2: Detect dominant dash/underscore prefix across >= 2 repos (or >= 50%)
+  const prefixCounts = new Map<string, number>();
+  for (const r of strippedOwner) {
+    const match = r.base.match(/^([a-z0-9]+[-_])/i);
+    if (match) {
+      const p = match[1].toLowerCase();
+      prefixCounts.set(p, (prefixCounts.get(p) || 0) + 1);
+    }
+  }
+
+  let dominantPrefix: string | null = null;
+  let dominantCount = 0;
+  for (const [prefix, count] of prefixCounts.entries()) {
+    if (count > dominantCount && count >= 2) {
+      dominantPrefix = prefix;
+      dominantCount = count;
+    }
+  }
+
+  const formatSegment = (raw: string): string => {
+    const trimmed = raw.replace(/^[-_]+|[-_]+$/g, '');
+    if (!trimmed) return raw;
+    // Title-case clean lowercase identifiers (e.g. "dashboard" -> "Dashboard", "control-plane" -> "Control Plane" or "control-plane")
+    if (/^[a-z0-9]+$/.test(trimmed)) {
+      if (trimmed.length <= 3 && /^(api|cli|sdk|ui|db|ops|k8s|ci|cd|ai|ml|web)$/i.test(trimmed)) {
+        return trimmed.toUpperCase();
+      }
+      return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+    }
+    if (/^[a-z0-9]+([-_][a-z0-9]+)+$/.test(trimmed)) {
+      return trimmed
+        .split(/[-_]/)
+        .map((part) =>
+          part.length <= 3 && /^(api|cli|sdk|ui|db|ops|k8s|web)$/i.test(part)
+            ? part.toUpperCase()
+            : part.charAt(0).toUpperCase() + part.slice(1),
+        )
+        .join('-');
+    }
+    return trimmed;
+  };
+
+  const candidates = strippedOwner.map((r) => {
+    let candidate = r.base;
+    if (dominantPrefix && r.base.toLowerCase().startsWith(dominantPrefix)) {
+      const remainder = r.base.slice(dominantPrefix.length);
+      if (remainder.length >= 2) {
+        candidate = formatSegment(remainder);
+      }
+    } else if (strippedOwner.length > 1) {
+      candidate = formatSegment(r.base);
+    }
+    return { ...r, candidate };
+  });
+
+  // Step 3: Verify uniqueness (avoid ambiguity)
+  const seenCounts = new Map<string, number>();
+  for (const c of candidates) {
+    const k = c.candidate.toLowerCase();
+    seenCounts.set(k, (seenCounts.get(k) || 0) + 1);
+  }
+
+  for (const c of candidates) {
+    const isUnique = (seenCounts.get(c.candidate.toLowerCase()) || 0) === 1;
+    const display = isUnique ? c.candidate : c.base;
+    result.set(c.id, display);
+    result.set(c.full.toLowerCase(), display);
+  }
+
+  return result;
+}
+
+export function resolveShortRepoName(
+  repoName: string,
+  shortNameMap?: Map<string, string>,
+): string {
+  if (!repoName) return '';
+  if (shortNameMap) {
+    const hit = shortNameMap.get(repoName.toLowerCase());
+    if (hit) return hit;
+  }
+  const slashIdx = repoName.lastIndexOf('/');
+  return slashIdx >= 0 ? repoName.slice(slashIdx + 1) : repoName;
+}
+
 export function formatRepoRef(
   targetRepoName: string | null | undefined,
   currentRepoName: string | null | undefined,
   number: number | null | undefined,
   kind: 'issue' | 'pull_request' | 'draft' = 'issue',
+  shortNameMap?: Map<string, string>,
 ): string {
   const showRepo =
     Boolean(targetRepoName) &&
     (!currentRepoName || targetRepoName!.toLowerCase() !== currentRepoName.toLowerCase());
-  const repoPrefix = showRepo ? `${targetRepoName}` : '';
+  const repoPrefix = showRepo
+    ? resolveShortRepoName(targetRepoName!, shortNameMap)
+    : '';
   if (number == null) return repoPrefix;
   if (kind === 'pull_request') {
     return showRepo ? `${repoPrefix}#${number}` : `PR #${number}`;

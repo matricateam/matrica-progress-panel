@@ -5,9 +5,12 @@ import {
   Bell,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   ChevronsDownUp,
   ChevronsUpDown,
+  HelpCircle,
   LayoutList,
   LogOut,
   Moon,
@@ -43,7 +46,12 @@ import {
   MobileFilterDrawer,
   type PersonRosterEntry,
 } from './components/DashboardSidebar';
-import { PENDING_KIND_META, formatClockTime } from './utils/formatters';
+import {
+  PENDING_KIND_META,
+  buildShortRepoNameMap,
+  formatClockTime,
+  resolveShortRepoName,
+} from './utils/formatters';
 import {
   extractItemMeta,
   generateStandupMarkdown,
@@ -78,6 +86,25 @@ const VIEW_TABS: ReadonlyArray<{ id: ViewMode; label: string; mobileLabel: strin
   { id: 'repos', label: 'بر اساس ریپو', mobileLabel: 'ریپوها' },
   { id: 'table', label: 'جدول کامل ایشوها', mobileLabel: 'جدول کامل' },
 ];
+
+const VIEW_HELP_COPY: Record<ViewMode, { title: string; body: string }> = {
+  action_by: {
+    title: 'نمای «باید اقدام کنند»',
+    body: 'در این نما، ایشوها و Pull Requestهای فعال بر اساس شخصی که هم‌اکنون باید اقدام بعدی (کدنویسی، اصلاح، ریویو یا Merge) را انجام دهد دسته‌بندی شده‌اند.',
+  },
+  waiting_for: {
+    title: 'نمای «منتظر دیگرانند»',
+    body: 'در این نما می‌توانید ببینید هر عضو تیم برای پیشبرد کار خود منتظر اقدام چه کسانی (ریویو، تایید، پاسخ منشن یا رفع وابستگی) است.',
+  },
+  repos: {
+    title: 'نمای «بر اساس ریپو»',
+    body: 'وضعیت پیشرفت، تعداد کارهای فعال، بک‌لاگ و موارد انجام‌شده هر ریپازیتوری پروژه به تفکیک نمایش داده می‌شود.',
+  },
+  table: {
+    title: 'نمای «جدول کامل ایشوها»',
+    body: 'نمای جدولی یکپارچه از تمام موارد منطبق با فیلترها؛ با نگه‌داشتن نشانگر روی هر عنوان یا کلیک روی ردیف، پیش‌نمایش و جزئیات کامل نمایش داده می‌شود.',
+  },
+};
 
 async function fetchJsonWithTimeout<T>(
   url: string,
@@ -236,8 +263,11 @@ export default function App() {
   const initialSnapshot = useMemo(() => loadCachedSnapshot(), []);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.localStorage.getItem('riton-theme') === 'dark';
+    if (typeof window === 'undefined') return true;
+    const saved = window.localStorage.getItem('riton-theme');
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+    return true;
   });
 
   // URL-synced workspace filters
@@ -259,8 +289,11 @@ export default function App() {
     return window.localStorage.getItem(ME_PERSON_STORAGE_KEY) || null;
   });
 
-  // Mobile drawer & collapsible groups & standup copy feedback
+  // Mobile drawer, summary disclosure, contextual view help, collapsible groups & standup feedback
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileSummaryExpanded, setMobileSummaryExpanded] = useState(false);
+  const [viewHelpOpen, setViewHelpOpen] = useState(false);
+  const viewHelpRef = useRef<HTMLDivElement | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [standupCopied, setStandupCopied] = useState(false);
 
@@ -301,7 +334,6 @@ export default function App() {
     return window.localStorage.getItem('riton-browser-notify') !== '0';
   });
   const [osNotifyNote, setOsNotifyNote] = useState<string | null>(null);
-  const [osBannerDismissed, setOsBannerDismissed] = useState(false);
 
   const prevItemsRef = useRef<TrackedItem[] | null>(initialSnapshot ? initialSnapshot.items : null);
   const inFlightRef = useRef(false);
@@ -317,6 +349,24 @@ export default function App() {
     document.documentElement.classList.toggle('dark', darkMode);
     window.localStorage.setItem('riton-theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
+
+  useEffect(() => {
+    if (!viewHelpOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setViewHelpOpen(false);
+    };
+    const handlePointer = (e: PointerEvent) => {
+      if (viewHelpRef.current && !viewHelpRef.current.contains(e.target as Node)) {
+        setViewHelpOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    document.addEventListener('pointerdown', handlePointer);
+    return () => {
+      window.removeEventListener('keydown', handleKey);
+      document.removeEventListener('pointerdown', handlePointer);
+    };
+  }, [viewHelpOpen]);
 
   const handleChangeCurrentMe = useCallback((personId: string | null) => {
     setCurrentMeId(personId);
@@ -856,7 +906,6 @@ export default function App() {
       if (result === 'granted') {
         setBrowserNotifyEnabled(true);
         window.localStorage.setItem('riton-browser-notify', '1');
-        setOsBannerDismissed(true);
         if (soundEnabled) void playNotificationChime(soundPreset);
         sendOsNotification(
           'اعلان سیستم‌عامل فعال شد',
@@ -946,6 +995,11 @@ export default function App() {
     itemsByIdRef.current = map;
     return map;
   }, [data]);
+
+  const shortRepoNames = useMemo(
+    () => buildShortRepoNameMap(data?.repositories || []),
+    [data?.repositories],
+  );
 
   // Open URL-referenced item drawer once data arrives
   useEffect(() => {
@@ -1311,70 +1365,122 @@ export default function App() {
     totalProjectItems > 0 && data
       ? Math.round((data.summary.completedCount / totalProjectItems) * 100)
       : 0;
-  const showOsPromptBar =
-    Boolean(data) && browserPermission === 'default' && !osBannerDismissed;
 
   const isOnlyMyTasksActive = Boolean(currentMeId && selectedPersonId === currentMeId);
+  const canCollapseGroups = viewMode !== 'table' && currentGroupKeys.length > 1;
+  const needsOsNotificationPrompt = Boolean(data) && browserPermission === 'default';
+  const activeViewHelp = VIEW_HELP_COPY[viewMode];
+
+  const stageTiles = data
+    ? ([
+        {
+          id: 'active' as const,
+          title: 'همه فعال‌ها',
+          mobileTitle: 'فعال‌ها',
+          count: data.summary.activePending,
+          countClass: 'text-[var(--text-primary)]',
+          sub: `در ${data.repositories.length} ریپازیتوری`,
+          subClass: 'text-[var(--text-muted)]',
+          barClass: 'bg-[var(--accent-primary)]',
+        },
+        {
+          id: 'code_review' as const,
+          title: 'منتظر Code Review',
+          mobileTitle: 'ریویو',
+          count: data.summary.codeReviewPending,
+          countClass: 'sem-text-amber',
+          sub:
+            data.summary.readyToMerge > 0
+              ? `${data.summary.readyToMerge} آماده Merge`
+              : 'بررسی و تایید PRها',
+          subClass:
+            data.summary.readyToMerge > 0
+              ? 'sem-text-emerald font-medium'
+              : 'text-[var(--text-muted)]',
+          barClass: 'bg-[var(--sem-amber-fg)]',
+        },
+        {
+          id: 'implementation' as const,
+          title: 'پیاده‌سازی و اصلاح',
+          mobileTitle: 'پیاده‌سازی',
+          count: data.summary.implementationPending,
+          countClass: 'sem-text-blue',
+          sub:
+            data.summary.changesRequested > 0
+              ? `${data.summary.changesRequested} نیاز به اصلاح`
+              : 'کدنویسی و رفع کامنت‌ها',
+          subClass:
+            data.summary.changesRequested > 0
+              ? 'sem-text-coral font-medium'
+              : 'text-[var(--text-muted)]',
+          barClass: 'bg-[var(--accent-primary)]',
+        },
+        {
+          id: 'backlog_blocked' as const,
+          title: 'بک‌لاگ و مسدود',
+          mobileTitle: 'بک‌لاگ',
+          count: backlogBlockedTotal,
+          countClass: 'text-[var(--text-secondary)]',
+          sub:
+            data.summary.blockedCount > 0
+              ? `${data.summary.blockedCount} مورد مسدود`
+              : 'در صف انتظار',
+          subClass:
+            data.summary.blockedCount > 0
+              ? 'sem-text-coral font-medium'
+              : 'text-[var(--text-muted)]',
+          barClass: 'bg-[var(--text-secondary)]',
+        },
+      ] as const)
+    : [];
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Top Header */}
-      <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
-          {/* Right Zone (Start in RTL): Mobile Filter Trigger + H1 Project Title */}
+    <div className="min-h-screen flex flex-col overflow-x-clip text-[var(--text-primary)]">
+      {/* Compact Application Header (48px mobile / 56px desktop) */}
+      <header className="sticky top-0 z-30 bg-[var(--surface-header)] backdrop-blur-md border-b border-[var(--border-subtle)]">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-12 sm:h-14 flex items-center justify-between gap-3">
+          {/* Start Zone (Right in RTL): Product / Project Title */}
           <div className="flex items-center gap-2.5 min-w-0">
-            {data && (
-              <button
-                type="button"
-                onClick={() => setMobileDrawerOpen(true)}
-                aria-label="فیلترها و تنظیمات"
-                className="lg:hidden relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span className="hidden xs:inline sm:inline">فیلترها و تنظیمات</span>
-                {activeFilterCount > 0 && (
-                  <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-blue-600 text-white font-mono text-[10px] font-bold tabular-nums">
-                    {activeFilterCount}
-                  </span>
-                )}
-              </button>
-            )}
-
-            <h1
-              dir="ltr"
-              className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap truncate"
-            >
-              {data?.projectTitle || 'Riton Hackathon ID 2026'}
+            <h1 className="text-[14.5px] sm:text-[16px] font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap truncate">
+              <bdi dir="ltr">{data?.projectTitle || 'Riton Hackathon ID 2026'}</bdi>
             </h1>
           </div>
 
-          {/* Center Zone (Desktop Only >= 1024px): View Tabs */}
-          <nav
-            aria-label="نمای نمایش"
-            className="hidden lg:flex items-center gap-5 xl:gap-6 text-sm font-medium h-full"
-          >
-            {VIEW_TABS.map((tab) => {
-              const active = viewMode === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-current={active ? 'page' : undefined}
-                  onClick={() => setViewMode(tab.id)}
-                  className={`h-full inline-flex items-center border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'border-blue-600 dark:border-blue-400 text-slate-900 dark:text-white font-semibold'
-                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </nav>
+          {/* Center Zone (Desktop >= 1024px): 4 Primary Views */}
+          {data && (
+            <nav
+              aria-label="نمای نمایش"
+              className="hidden lg:flex items-center gap-1 xl:gap-1.5 h-full"
+            >
+              {VIEW_TABS.map((tab) => {
+                const active = viewMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => setViewMode(tab.id)}
+                    className={`relative h-full px-3 inline-flex items-center text-[13px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] font-medium'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-full bg-[var(--accent-primary)]"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
 
-          {/* Left Zone (End in RTL): Compact Utility Cluster */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* End Zone (Left in RTL): Quiet Utility Controls */}
+          <div className="flex items-center gap-1.5 shrink-0">
             {/* Persistent "من کی‌ام؟" Selector (sm+) */}
             {data && peopleRoster.length > 0 && (
               <div className="hidden sm:flex items-center">
@@ -1383,10 +1489,8 @@ export default function App() {
                 </label>
                 <div className="relative flex items-center">
                   <UserCheck
-                    className={`w-3.5 h-3.5 absolute right-2.5 pointer-events-none ${
-                      currentMeId
-                        ? 'text-blue-600 dark:text-blue-400'
-                        : 'text-slate-400'
+                    className={`w-3.5 h-3.5 absolute start-2.5 pointer-events-none ${
+                      currentMeId ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
                     }`}
                   />
                   <select
@@ -1394,10 +1498,10 @@ export default function App() {
                     value={currentMeId || ''}
                     onChange={(e) => handleChangeCurrentMe(e.target.value || null)}
                     title="انتخاب نام شما برای پین شدن در بالای لیست و فیلتر سریع"
-                    className={`pr-7 pl-2.5 py-1.5 text-xs rounded-lg border transition-colors cursor-pointer max-w-[138px] truncate focus:outline-none focus:ring-2 focus:ring-blue-500/30 ${
+                    className={`ps-7 pe-2.5 h-8 text-xs rounded-[8px] border transition-colors cursor-pointer max-w-[136px] truncate focus:outline-none ${
                       currentMeId
-                        ? 'bg-blue-50/70 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 font-medium'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                        ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)] font-medium'
+                        : 'mp-input text-[var(--text-secondary)]'
                     }`}
                   >
                     <option value="">من کی‌ام؟</option>
@@ -1411,13 +1515,13 @@ export default function App() {
               </div>
             )}
 
-            {/* Background Sync Status / Non-intrusive Retry Badge */}
+            {/* Quiet Sync Status or Zero-Shift Warning Retry */}
             {data && errorMessage ? (
               <button
                 type="button"
                 onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
                 title={errorMessage}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[8px] text-[11.5px] font-medium sem-amber border transition-colors cursor-pointer whitespace-nowrap"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden md:inline">خطای همگام‌سازی · تلاش مجدد</span>
@@ -1429,21 +1533,23 @@ export default function App() {
                 onClick={handleToggleAutoSync}
                 title={
                   autoSyncEnabled
-                    ? `آخرین همگام‌سازی: ${formatClockTime(data.fetchedAt, true)} · کلیک برای توقف بروزرسانی خودکار`
+                    ? `آخرین همگام‌سازی: ${formatClockTime(data.fetchedAt, true)} · بروزرسانی بعدی در ${secondsUntilSync} ثانیه · کلیک برای توقف`
                     : `بروزرسانی خودکار متوقف است · کلیک برای شروع مجدد`
                 }
-                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                className="hidden md:inline-flex items-center gap-1.5 h-8 px-2 rounded-[8px] text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/70 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
                 {autoSyncEnabled ? (
-                  <Pause className="w-3 h-3 text-slate-400" />
+                  <Pause className="w-3 h-3 text-[var(--text-faint)]" />
                 ) : (
-                  <Play className="w-3 h-3 text-amber-500" />
+                  <Play className="w-3 h-3 sem-text-amber" />
                 )}
-                <span className="font-mono">{formatClockTime(data.fetchedAt)}</span>
-                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                <bdi dir="ltr" className="font-mono text-[var(--text-secondary)]">
+                  {formatClockTime(data.fetchedAt)}
+                </bdi>
+                <span className="text-[var(--border-strong)]" aria-hidden="true">
                   ·
                 </span>
-                <span className="text-slate-400 dark:text-slate-500 font-mono">
+                <span className="font-mono text-[11px] min-w-[26px] text-start">
                   {autoSyncEnabled ? `${secondsUntilSync}s` : 'متوقف'}
                 </span>
               </button>
@@ -1459,18 +1565,28 @@ export default function App() {
                   aria-expanded={notificationsOpen}
                   aria-haspopup="dialog"
                   aria-label={`اعلان‌ها و صدا${unreadCount > 0 ? ` (${unreadCount} خوانده‌نشده)` : ''}`}
-                  className={`relative p-2 rounded-lg border transition-colors cursor-pointer ${
+                  title={
+                    needsOsNotificationPrompt
+                      ? 'اعلان‌ها و صدا (فعال‌سازی نوتیفیکیشن سیستم‌عامل در دسترس است)'
+                      : 'اعلان‌ها و تنظیمات صدا'
+                  }
+                  className={`relative h-8 w-8 inline-flex items-center justify-center rounded-[8px] border transition-colors cursor-pointer ${
                     notificationsOpen || unreadCount > 0
-                      ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'bg-[var(--accent-primary-soft)] border-[var(--sem-blue-border)] text-[var(--accent-primary)]'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/80'
                   }`}
                 >
                   <Bell className="w-4 h-4" />
-                  {unreadCount > 0 && (
-                    <span className="absolute -top-1 -left-1 min-w-[17px] h-[17px] px-1 rounded-full bg-blue-600 text-white font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {unreadCount > 0 ? (
+                    <span className="absolute -top-1 -start-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--accent-primary)] text-white dark:text-[#0B1017] font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
                       {unreadCount > 9 ? '9+' : unreadCount}
                     </span>
-                  )}
+                  ) : needsOsNotificationPrompt ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-1.5 start-1.5 w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]"
+                    />
+                  ) : null}
                 </button>
 
                 <NotificationPopover
@@ -1506,7 +1622,7 @@ export default function App() {
               onClick={() => setDarkMode((prev) => !prev)}
               aria-label={darkMode ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}
               title={darkMode ? 'تم روشن' : 'تم تیره'}
-              className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="h-8 w-8 inline-flex items-center justify-center rounded-[8px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/80 transition-colors cursor-pointer"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -1518,34 +1634,36 @@ export default function App() {
                 onClick={handleLogout}
                 aria-label="خروج از حساب گیتهاب"
                 title="خروج از حساب گیتهاب"
-                className="hidden sm:inline-flex p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                className="hidden sm:inline-flex h-8 w-8 items-center justify-center rounded-[8px] text-[var(--text-muted)] hover:sem-text-coral hover:bg-[var(--sem-coral-bg)] transition-colors cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
               </button>
             )}
 
-            {/* Primary Refresh Button */}
+            {/* Manual Refresh Button */}
             <button
               type="button"
               onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
               disabled={refreshing || loading}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-label={refreshing ? 'در حال بروزرسانی' : 'بروزرسانی داده‌ها'}
+              title="بروزرسانی دستی از گیتهاب"
+              className="inline-flex items-center justify-center gap-1.5 h-8 px-2.5 sm:px-3 text-xs font-medium rounded-[8px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white dark:text-[#0B1017] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               <span className="hidden sm:inline">
-                {refreshing ? 'در حال بروزرسانی...' : 'بروزرسانی'}
+                {refreshing ? 'بروزرسانی...' : 'بروزرسانی'}
               </span>
             </button>
           </div>
         </div>
 
-        {/* Single Clean Mobile & Tablet Navigation Bar (< 1024px) — Zero Duplication */}
+        {/* Compact Mobile & Tablet View Tabs (< 1024px) */}
         {data && (
           <nav
             aria-label="نمای نمایش موبایل"
-            className="lg:hidden border-t border-slate-200/80 dark:border-slate-800/80 bg-white dark:bg-slate-900 px-3"
+            className="lg:hidden border-t border-[var(--border-subtle)] px-2"
           >
-            <div className="grid grid-cols-4 gap-1">
+            <div className="grid grid-cols-4">
               {VIEW_TABS.map((tab) => {
                 const active = viewMode === tab.id;
                 return (
@@ -1554,13 +1672,19 @@ export default function App() {
                     type="button"
                     aria-current={active ? 'page' : undefined}
                     onClick={() => setViewMode(tab.id)}
-                    className={`py-2.5 px-1 text-xs font-medium border-b-2 transition-colors cursor-pointer truncate ${
+                    className={`relative h-[38px] px-1 text-[11.5px] transition-colors cursor-pointer truncate ${
                       active
-                        ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300 font-semibold'
-                        : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] font-medium'
                     }`}
                   >
                     {tab.mobileLabel}
+                    {active && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-2.5 bottom-0 h-[2px] rounded-t-full bg-[var(--accent-primary)]"
+                      />
+                    )}
                   </button>
                 );
               })}
@@ -1569,12 +1693,12 @@ export default function App() {
         )}
       </header>
 
-      {/* Main Content */}
+      {/* Main Workspace */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto">
         {loading && !data ? (
-          <div className="p-6 max-w-6xl mx-auto space-y-6">
+          <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-4">
             {slowLoadingSeconds >= 5 && (
-              <div className="px-4 py-3 rounded-xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-900/60 text-xs text-blue-800 dark:text-blue-200 flex items-center justify-between gap-4">
+              <div className="px-4 py-3 rounded-[10px] sem-blue border text-xs flex items-center justify-between gap-4">
                 <span>
                   دریافت اطلاعات زنده از GitHub Projects بیش از ۵ ثانیه طول کشیده است؛ در حال بارگذاری ریپازیتوری‌ها و وضعیت Pull Requestها...
                 </span>
@@ -1583,19 +1707,22 @@ export default function App() {
                 </span>
               </div>
             )}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-              {[0, 1, 2, 3].map((i) => (
-                <div
-                  key={i}
-                  className="h-24 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 animate-pulse"
-                />
-              ))}
+            <div className="mp-panel rounded-[12px] overflow-hidden animate-pulse">
+              <div className="h-10 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/60" />
+              <div className="grid grid-cols-2 md:grid-cols-4 divide-x divide-[var(--border-subtle)]">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="h-16 p-3.5 space-y-2">
+                    <div className="h-3 w-20 rounded bg-[var(--surface-hover)]" />
+                    <div className="h-5 w-12 rounded bg-[var(--surface-hover)]" />
+                  </div>
+                ))}
+              </div>
             </div>
-            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="mp-panel rounded-[12px] divide-y divide-[var(--border-subtle)]">
               {[0, 1, 2, 3, 4].map((i) => (
                 <div key={i} className="h-14 px-5 flex items-center justify-between animate-pulse">
-                  <div className="h-4 w-72 max-w-[60%] bg-slate-200 dark:bg-slate-800 rounded" />
-                  <div className="h-4 w-24 bg-slate-200 dark:bg-slate-800 rounded" />
+                  <div className="h-3.5 w-72 max-w-[60%] bg-[var(--surface-hover)] rounded" />
+                  <div className="h-3.5 w-24 bg-[var(--surface-hover)] rounded" />
                 </div>
               ))}
             </div>
@@ -1614,24 +1741,28 @@ export default function App() {
             }}
           />
         ) : errorMessage && !data ? (
-          <div className="max-w-2xl mx-auto py-16 px-6">
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-4">
-              <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400 font-semibold">
+          <div className="max-w-2xl mx-auto py-16 px-5">
+            <div className="mp-panel rounded-[12px] p-7 space-y-4">
+              <div className="flex items-center gap-2.5 sem-text-coral font-semibold text-sm">
                 <AlertCircle className="w-5 h-5 shrink-0" />
                 <h2>خطا در دریافت اطلاعات پروژه</h2>
               </div>
-              <p className="text-sm leading-7 text-slate-600 dark:text-slate-400">{errorMessage}</p>
+              <p className="text-[13.5px] leading-7 text-[var(--text-secondary)]">
+                {errorMessage}
+              </p>
               {rateLimitResetAt && (
-                <p className="text-xs text-slate-500 dark:text-slate-400">
+                <p className="text-xs text-[var(--text-muted)]">
                   زمان ریست سهمیه گیتهاب:{' '}
-                  <span className="font-mono">{formatClockTime(rateLimitResetAt)}</span>
+                  <bdi dir="ltr" className="font-mono">
+                    {formatClockTime(rateLimitResetAt)}
+                  </bdi>
                 </p>
               )}
-              <div className="pt-2 flex items-center gap-3 flex-wrap">
+              <div className="pt-2 flex items-center gap-2.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer"
+                  className="px-4 py-2 text-xs font-medium rounded-[8px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white dark:text-[#0B1017] transition-colors cursor-pointer"
                 >
                   تلاش مجدد
                 </button>
@@ -1641,7 +1772,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setForceOAuthView(true)}
-                      className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                      className="px-4 py-2 text-xs font-medium rounded-[8px] mp-control cursor-pointer"
                     >
                       ورود با حساب گیتهاب خودتان (OAuth)
                     </button>
@@ -1650,7 +1781,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleLogout}
-                    className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    className="px-4 py-2 text-xs font-medium rounded-[8px] mp-control cursor-pointer"
                   >
                     قطع اتصال
                   </button>
@@ -1660,11 +1791,12 @@ export default function App() {
           </div>
         ) : data ? (
           <div className="flex lg:flex-row min-h-[calc(100vh-3.5rem)]">
-            {/* Desktop Sticky Sidebar (1024px+ intact, never stacks above main) */}
-            <aside className="hidden lg:block w-[276px] xl:w-[292px] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-              <div className="sticky top-14 max-h-[calc(100vh-3.5rem)] overflow-y-auto px-3.5 py-5">
+            {/* Desktop RTL Right Sidebar (>= 1024px) */}
+            <aside className="hidden lg:block w-[256px] xl:w-[268px] shrink-0 border-e border-[var(--border-subtle)] bg-[var(--surface-sidebar)] backdrop-blur-xs">
+              <div className="sticky top-14 max-h-[calc(100vh-3.5rem)] overflow-y-auto px-3 py-4">
                 <DashboardSidebarContent
                   repositories={data.repositories}
+                  shortRepoNames={shortRepoNames}
                   totalActivePending={data.summary.activePending}
                   peopleRoster={peopleRoster}
                   selectedRepoId={selectedRepoId}
@@ -1677,11 +1809,12 @@ export default function App() {
               </div>
             </aside>
 
-            {/* Mobile Slide-Over Sidebar Drawer (< 1024px) */}
+            {/* Mobile Bottom Sheet / Tablet Drawer (< 1024px) */}
             <MobileFilterDrawer
               open={mobileDrawerOpen}
               onClose={() => setMobileDrawerOpen(false)}
               repositories={data.repositories}
+              shortRepoNames={shortRepoNames}
               totalActivePending={data.summary.activePending}
               peopleRoster={peopleRoster}
               selectedRepoId={selectedRepoId}
@@ -1690,6 +1823,22 @@ export default function App() {
               onSelectRepo={setSelectedRepoId}
               onSelectPerson={setSelectedPersonId}
               onChangeCurrentMe={handleChangeCurrentMe}
+              priorityFilter={priorityFilter}
+              onChangePriorityFilter={setPriorityFilter}
+              sortMode={sortMode}
+              onChangeSortMode={setSortMode}
+              density={density}
+              onChangeDensity={setDensity}
+              showCompleted={showCompleted}
+              completedCount={data.summary.completedCount}
+              onToggleShowCompleted={() => setShowCompleted((prev) => !prev)}
+              canCollapseGroups={canCollapseGroups}
+              allGroupsCollapsed={allGroupsCollapsed}
+              onCollapseOrExpandAll={handleCollapseOrExpandAll}
+              standupCopied={standupCopied}
+              onCopyStandup={handleCopyStandup}
+              hasActiveFilters={hasActiveFilters}
+              onResetFilters={resetFilters}
               autoSyncEnabled={autoSyncEnabled}
               secondsUntilSync={secondsUntilSync}
               onToggleAutoSync={handleToggleAutoSync}
@@ -1701,129 +1850,116 @@ export default function App() {
               onLogout={handleLogout}
             />
 
-            {/* Primary Viewport */}
-            <div className="flex-1 min-w-0 px-3.5 sm:px-6 lg:px-7 py-5 space-y-5">
-              {/* Clean 1-click OS Notification Opt-In Bar */}
-              {showOsPromptBar && (
-                <div className="px-4 py-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex items-center justify-between gap-4 flex-wrap text-xs">
-                  <div className="flex items-center gap-2.5 text-slate-700 dark:text-slate-300">
-                    <Bell className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                    <span>
-                      برای دریافت نوتیفیکیشن سیستم‌عامل و صدا هنگام کار در تب یا پنجره دیگر، اعلان مرورگر را فعال کنید.
+            {/* Primary Content Column */}
+            <div className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-3 sm:py-3.5 space-y-3">
+              {/* Cohesive Unified Progress + Stage Summary Surface */}
+              <section
+                aria-label="خلاصه وضعیت و فیلتر مرحله"
+                className="mp-panel rounded-[12px] overflow-visible"
+              >
+                {/* Slim Overall Progress Header Row */}
+                <div className="px-3 sm:px-4 py-2 border-b border-[var(--border-subtle)] flex items-center gap-3">
+                  <div className="flex items-center gap-2 text-xs shrink-0">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      پیشرفت کلی
                     </span>
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      onClick={handleToggleBrowserNotify}
-                      className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                    <bdi
+                      dir="ltr"
+                      className="font-mono text-[12px] tabular-nums sem-text-emerald font-semibold"
                     >
-                      فعال‌سازی اعلان سیستم‌عامل
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOsBannerDismissed(true)}
-                      aria-label="بستن"
-                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
+                      {overallProgressPct}%
+                    </bdi>
                   </div>
-                </div>
-              )}
 
-              {/* Overall Hackathon Progress Bar + Interactive 4-Tile KPI Filter Strip (Deduplicated) */}
-              <section aria-label="خلاصه وضعیت و فیلتر مرحله" className="space-y-3">
-                {/* Subtle Overall Progress Bar */}
-                {totalProjectItems > 0 && (
-                  <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl flex items-center gap-4 flex-wrap">
-                    <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 shrink-0">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">
-                        پیشرفت کلی هکاتون
-                      </span>
-                      <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
-                        {overallProgressPct}%
-                      </span>
-                    </div>
+                  {totalProjectItems > 0 && (
                     <div
                       role="progressbar"
                       aria-valuenow={overallProgressPct}
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-label="درصد تکمیل پروژه"
-                      className="flex-1 min-w-[140px] h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden"
+                      className="flex-1 min-w-[64px] h-[4px] rounded-full bg-[var(--surface-inset)] overflow-hidden"
                     >
                       <div
-                        className="h-full rounded-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300"
+                        className="h-full rounded-full bg-[var(--accent-secondary)] transition-all duration-300"
                         style={{ width: `${overallProgressPct}%` }}
                       />
                     </div>
-                    <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                      {data.summary.completedCount} انجام‌شده از {totalProjectItems} مورد
+                  )}
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11.5px] font-mono tabular-nums text-[var(--text-muted)]">
+                      <span className="hidden sm:inline">
+                        {data.summary.completedCount} انجام‌شده از {totalProjectItems}
+                      </span>
+                      <bdi dir="ltr" className="sm:hidden">
+                        {data.summary.completedCount}/{totalProjectItems}
+                      </bdi>
+                    </span>
+
+                    {/* Mobile Collapsible Detail Disclosure */}
+                    <button
+                      type="button"
+                      onClick={() => setMobileSummaryExpanded((prev) => !prev)}
+                      aria-expanded={mobileSummaryExpanded}
+                      aria-label={mobileSummaryExpanded ? 'بستن جزئیات خلاصه' : 'نمایش جزئیات خلاصه'}
+                      className="md:hidden p-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+                    >
+                      {mobileSummaryExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    {/* Desktop Contextual View Help Control */}
+                    <div ref={viewHelpRef} className="relative hidden md:block">
+                      <button
+                        type="button"
+                        onClick={() => setViewHelpOpen((prev) => !prev)}
+                        aria-expanded={viewHelpOpen}
+                        aria-label="راهنمای نمای فعلی"
+                        title="راهنمای نمای فعلی"
+                        className={`p-1 rounded-[6px] transition-colors cursor-pointer ${
+                          viewHelpOpen
+                            ? 'text-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+
+                      {viewHelpOpen && (
+                        <div
+                          role="dialog"
+                          aria-label={activeViewHelp.title}
+                          className="absolute end-0 top-full mt-2 z-40 w-[300px] mp-popover rounded-[10px] p-3.5 space-y-1.5 text-start"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                              {activeViewHelp.title}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setViewHelpOpen(false)}
+                              aria-label="بستن راهنما"
+                              className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <p className="text-[12px] leading-5 text-[var(--text-secondary)]">
+                            {activeViewHelp.body}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   </div>
-                )}
+                </div>
 
-                {/* Interactive KPI Filter Tiles */}
-                <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-                  {(
-                    [
-                      {
-                        id: 'active' as const,
-                        title: 'همه فعال‌ها',
-                        count: data.summary.activePending,
-                        countClass: 'text-slate-900 dark:text-slate-50',
-                        sub: `در ${data.repositories.length} ریپازیتوری`,
-                        subClass: 'text-slate-500 dark:text-slate-400',
-                        ringClass: 'ring-blue-600 dark:ring-blue-400 border-blue-600 dark:border-blue-400',
-                      },
-                      {
-                        id: 'code_review' as const,
-                        title: 'منتظر Code Review',
-                        count: data.summary.codeReviewPending,
-                        countClass: 'text-amber-700 dark:text-amber-400',
-                        sub:
-                          data.summary.readyToMerge > 0
-                            ? `${data.summary.readyToMerge} آماده Merge`
-                            : 'بررسی و تایید PRها',
-                        subClass:
-                          data.summary.readyToMerge > 0
-                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                            : 'text-slate-500 dark:text-slate-400',
-                        ringClass: 'ring-amber-600 dark:ring-amber-400 border-amber-500 dark:border-amber-400',
-                      },
-                      {
-                        id: 'implementation' as const,
-                        title: 'منتظر پیاده‌سازی / اصلاح',
-                        count: data.summary.implementationPending,
-                        countClass: 'text-blue-700 dark:text-blue-400',
-                        sub:
-                          data.summary.changesRequested > 0
-                            ? `${data.summary.changesRequested} نیاز به اصلاح پس از ریویو`
-                            : 'کدنویسی و رفع کامنت‌ها',
-                        subClass:
-                          data.summary.changesRequested > 0
-                            ? 'text-rose-600 dark:text-rose-400 font-medium'
-                            : 'text-slate-500 dark:text-slate-400',
-                        ringClass: 'ring-blue-600 dark:ring-blue-400 border-blue-600 dark:border-blue-400',
-                      },
-                      {
-                        id: 'backlog_blocked' as const,
-                        title: 'بک‌لاگ و مسدود',
-                        count: backlogBlockedTotal,
-                        countClass: 'text-slate-700 dark:text-slate-200',
-                        sub:
-                          data.summary.blockedCount > 0
-                            ? `${data.summary.blockedCount} مورد مسدود (Blocked)`
-                            : 'در صف انتظار',
-                        subClass:
-                          data.summary.blockedCount > 0
-                            ? 'text-rose-600 dark:text-rose-400 font-medium'
-                            : 'text-slate-500 dark:text-slate-400',
-                        ringClass: 'ring-slate-600 dark:ring-slate-400 border-slate-500 dark:border-slate-400',
-                      },
-                    ] as const
-                  ).map((tile) => {
+                {/* Desktop & Tablet Cohesive 4-Segment Stage Filter Bar */}
+                <div className="hidden md:grid md:grid-cols-4 divide-x divide-[var(--border-subtle)] rounded-b-[11px] overflow-hidden">
+                  {stageTiles.map((tile) => {
                     const isActive = actionFilter === tile.id;
                     return (
                       <button
@@ -1831,70 +1967,140 @@ export default function App() {
                         type="button"
                         aria-pressed={isActive}
                         onClick={() =>
-                          setActionFilter(
-                            isActive && tile.id !== 'active' ? 'active' : tile.id,
-                          )
+                          setActionFilter(isActive && tile.id !== 'active' ? 'active' : tile.id)
                         }
-                        className={`text-right p-4 rounded-xl border bg-white dark:bg-slate-900 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                        className={`relative text-start px-4 py-2.5 transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)] ${
                           isActive
-                            ? `ring-1 ${tile.ringClass} shadow-xs`
-                            : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                            ? 'bg-[var(--accent-primary-soft)]'
+                            : 'hover:bg-[var(--surface-hover)]/55'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                          <span
+                            className={`text-[12px] truncate ${
+                              isActive
+                                ? 'font-semibold text-[var(--text-primary)]'
+                                : 'font-medium text-[var(--text-secondary)]'
+                            }`}
+                          >
                             {tile.title}
                           </span>
-                          {isActive && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
-                              فیلتر فعال
-                            </span>
-                          )}
                         </div>
-                        <div className="mt-2 flex items-baseline gap-2.5 flex-wrap">
+                        <div className="mt-1 flex items-baseline gap-2 flex-wrap">
                           <span
-                            className={`text-2xl font-bold font-mono tabular-nums ${tile.countClass}`}
+                            className={`text-[21px] leading-tight font-bold font-mono tabular-nums ${tile.countClass}`}
                           >
                             {tile.count}
                           </span>
-                          <span className={`text-[11px] tabular-nums ${tile.subClass}`}>
+                          <span className={`text-[11px] truncate tabular-nums ${tile.subClass}`}>
                             {tile.sub}
                           </span>
                         </div>
+                        {isActive && (
+                          <span
+                            aria-hidden="true"
+                            className={`absolute inset-x-0 bottom-0 h-[2px] ${tile.barClass}`}
+                          />
+                        )}
                       </button>
                     );
                   })}
                 </div>
+
+                {/* Mobile Compact Single-Row Stage Strip (< 768px) */}
+                <div
+                  className={`grid grid-cols-4 divide-x divide-[var(--border-subtle)] md:hidden overflow-hidden ${
+                    mobileSummaryExpanded ? '' : 'rounded-b-[11px]'
+                  }`}
+                >
+                  {stageTiles.map((tile) => {
+                    const isActive = actionFilter === tile.id;
+                    return (
+                      <button
+                        key={tile.id}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() =>
+                          setActionFilter(isActive && tile.id !== 'active' ? 'active' : tile.id)
+                        }
+                        className={`relative py-2 px-1 text-center transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-[var(--accent-primary-soft)]'
+                            : 'hover:bg-[var(--surface-hover)]/50'
+                        }`}
+                      >
+                        <div
+                          className={`text-[15px] leading-tight font-bold font-mono tabular-nums ${tile.countClass}`}
+                        >
+                          {tile.count}
+                        </div>
+                        <div
+                          className={`mt-0.5 text-[10.5px] truncate ${
+                            isActive
+                              ? 'font-semibold text-[var(--text-primary)]'
+                              : 'text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {tile.mobileTitle}
+                        </div>
+                        {isActive && (
+                          <span
+                            aria-hidden="true"
+                            className={`absolute inset-x-1 bottom-0 h-[2px] rounded-t-full ${tile.barClass}`}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Mobile Expandable Details */}
+                {mobileSummaryExpanded && (
+                  <div className="md:hidden px-3 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)]/50 space-y-2 text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2 flex-wrap tabular-nums">
+                      <span className="sem-text-emerald font-medium">
+                        {data.summary.readyToMerge} آماده Merge
+                      </span>
+                      <span className="sem-text-coral font-medium">
+                        {data.summary.changesRequested} نیاز به اصلاح
+                      </span>
+                      <span className="text-[var(--text-secondary)]">
+                        {data.summary.blockedCount} مسدود
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-5 text-[var(--text-muted)]">
+                      {activeViewHelp.body}
+                    </p>
+                  </div>
+                )}
               </section>
 
-              {/* Wrapping Flex Toolbar (Zero Horizontal Scrollbars) */}
+              {/* Mobile Compact Search + Bottom Sheet Trigger (< 768px) */}
               <section
-                aria-label="ابزار جستجو، فیلتر و نمایش"
-                className="flex flex-wrap items-center gap-2.5"
+                aria-label="جستجو و باز کردن فیلترها"
+                className="flex md:hidden items-center gap-2"
               >
-                {/* Search Input */}
-                <div className="relative min-w-[200px] flex-1 sm:max-w-[270px]">
-                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="جستجوی ایشو، فرد یا ریپو..."
-                    className="w-full pr-9 pl-8 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                    className="w-full h-9 ps-8 pe-8 text-xs rounded-[8px] mp-input"
                   />
                   {searchQuery && (
                     <button
                       type="button"
                       onClick={() => setSearchQuery('')}
                       aria-label="پاک کردن جستجو"
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      className="absolute end-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   )}
                 </div>
 
-                {/* 1-Click "فقط کارهای من" Filter when "من کی‌ام؟" is selected */}
                 {currentMeId && (
                   <button
                     type="button"
@@ -1902,23 +2108,98 @@ export default function App() {
                     onClick={() =>
                       setSelectedPersonId(isOnlyMyTasksActive ? null : currentMeId)
                     }
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`h-9 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded-[8px] border transition-colors shrink-0 cursor-pointer ${
                       isOnlyMyTasksActive
-                        ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700 dark:bg-blue-500 dark:border-blue-500'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400'
+                        ? 'bg-[var(--accent-primary)] text-white dark:text-[#0B1017] border-transparent'
+                        : 'mp-control'
                     }`}
                   >
                     <UserCheck className="w-3.5 h-3.5" />
-                    <span>فقط کارهای من</span>
+                    <span>من</span>
                   </button>
                 )}
 
-                {/* Priority / Type Filter */}
+                <button
+                  type="button"
+                  onClick={() => setMobileDrawerOpen(true)}
+                  aria-label="باز کردن فیلترها و تنظیمات"
+                  className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium rounded-[8px] mp-control shrink-0 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>فیلترها</span>
+                  {activeFilterCount > 0 && (
+                    <span className="inline-flex items-center justify-center min-w-[17px] h-[17px] px-1 rounded-full bg-[var(--accent-primary)] text-white dark:text-[#0B1017] font-mono text-[10px] font-bold tabular-nums">
+                      {activeFilterCount}
+                    </span>
+                  )}
+                </button>
+              </section>
+
+              {/* Desktop & Tablet Unified Search & Filter Toolbar (>= 768px) */}
+              <section
+                aria-label="ابزار جستجو، فیلتر و نمایش"
+                className="hidden md:flex items-center gap-2 flex-wrap"
+              >
+                {/* Search Input */}
+                <div className="relative flex-1 min-w-[180px] max-w-[260px]">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="جستجوی ایشو، فرد یا ریپو..."
+                    className="w-full h-9 ps-8 pe-8 text-xs rounded-[8px] mp-input"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="پاک کردن جستجو"
+                      className="absolute end-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Tablet Filter Drawer Trigger (md to lg only, where sidebar is hidden) */}
+                <button
+                  type="button"
+                  onClick={() => setMobileDrawerOpen(true)}
+                  className="lg:hidden h-9 px-2.5 inline-flex items-center gap-1.5 text-xs font-medium rounded-[8px] mp-control shrink-0 cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>ریپوها و تیم</span>
+                  {(selectedRepoId || selectedPersonId) && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]" />
+                  )}
+                </button>
+
+                {/* 1-Click "فقط کارهای من" */}
+                {currentMeId && (
+                  <button
+                    type="button"
+                    aria-pressed={isOnlyMyTasksActive}
+                    onClick={() =>
+                      setSelectedPersonId(isOnlyMyTasksActive ? null : currentMeId)
+                    }
+                    className={`h-9 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium rounded-[8px] border transition-colors whitespace-nowrap cursor-pointer ${
+                      isOnlyMyTasksActive
+                        ? 'bg-[var(--accent-primary)] text-white dark:text-[#0B1017] border-transparent'
+                        : 'mp-control'
+                    }`}
+                  >
+                    <UserCheck className="w-3.5 h-3.5" />
+                    <span>کارهای من</span>
+                  </button>
+                )}
+
+                {/* Priority Filter */}
                 <select
                   aria-label="فیلتر اولویت و نوع"
                   value={priorityFilter}
                   onChange={(e) => setPriorityFilter(e.target.value as PriorityFilter)}
-                  className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                  className="h-9 px-2.5 text-xs rounded-[8px] mp-input cursor-pointer"
                 >
                   <option value="all">همه اولویت‌ها</option>
                   <option value="P0">فقط P0 (بحرانی)</option>
@@ -1927,12 +2208,12 @@ export default function App() {
                   <option value="bug">فقط باگ‌ها</option>
                 </select>
 
-                {/* Sort Dropdown */}
+                {/* Sort Select */}
                 <select
                   aria-label="مرتب‌سازی"
                   value={sortMode}
                   onChange={(e) => setSortMode(e.target.value as SortMode)}
-                  className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
+                  className="h-9 px-2.5 text-xs rounded-[8px] mp-input cursor-pointer"
                 >
                   <option value="oldest_waiting">قدیمی‌ترین انتظار</option>
                   <option value="priority">اولویت (P0 اول)</option>
@@ -1940,126 +2221,127 @@ export default function App() {
                   <option value="repo">بر اساس ریپازیتوری</option>
                 </select>
 
-                {/* Density Toggle (فشرده / کامل) */}
+                {/* Density Segmented Control */}
                 <div
                   role="group"
                   aria-label="تراکم نمایش"
-                  className="inline-flex items-center p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded-lg border border-slate-200/80 dark:border-slate-700/60"
+                  className="h-9 inline-flex items-center p-0.5 rounded-[8px] bg-[var(--surface-inset)] border border-[var(--border-subtle)]"
                 >
                   <button
                     type="button"
                     aria-pressed={density === 'detailed'}
                     onClick={() => setDensity('detailed')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    title="نمای کامل"
+                    className={`h-full inline-flex items-center gap-1 px-2 text-xs font-medium rounded-[6px] transition-colors cursor-pointer whitespace-nowrap ${
                       density === 'detailed'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        ? 'bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <LayoutList className="w-3.5 h-3.5" />
-                    <span>کامل</span>
+                    <span className="hidden xl:inline">کامل</span>
                   </button>
                   <button
                     type="button"
                     aria-pressed={density === 'compact'}
                     onClick={() => setDensity('compact')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    title="نمای فشرده"
+                    className={`h-full inline-flex items-center gap-1 px-2 text-xs font-medium rounded-[6px] transition-colors cursor-pointer whitespace-nowrap ${
                       density === 'compact'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        ? 'bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <Rows3 className="w-3.5 h-3.5" />
-                    <span>فشرده</span>
+                    <span className="hidden xl:inline">فشرده</span>
                   </button>
                 </div>
 
-                {/* Collapse / Expand All Groups */}
-                {viewMode !== 'table' && currentGroupKeys.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={handleCollapseOrExpandAll}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    {allGroupsCollapsed ? (
-                      <>
-                        <ChevronsUpDown className="w-3.5 h-3.5" />
-                        <span>باز کردن همه</span>
-                      </>
-                    ) : (
-                      <>
-                        <ChevronsDownUp className="w-3.5 h-3.5" />
-                        <span>بستن همه</span>
-                      </>
-                    )}
-                  </button>
-                )}
-
-                {/* Modern Dark-Mode-Ready Pill Switch for نمایش انجام‌شده‌ها */}
+                {/* Show Completed Switch */}
                 <button
                   type="button"
                   role="switch"
                   aria-checked={showCompleted}
                   onClick={() => setShowCompleted((prev) => !prev)}
-                  className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
-                    showCompleted
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  className={`h-9 inline-flex items-center gap-2 px-2.5 text-xs font-medium rounded-[8px] border transition-colors whitespace-nowrap cursor-pointer tabular-nums ${
+                    showCompleted ? 'sem-emerald' : 'mp-control'
                   }`}
                 >
                   <span
                     aria-hidden="true"
                     className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
-                      showCompleted
-                        ? 'bg-emerald-600 dark:bg-emerald-500'
-                        : 'bg-slate-300 dark:bg-slate-700'
+                      showCompleted ? 'bg-[var(--accent-secondary)]' : 'bg-[var(--border-strong)]'
                     }`}
                   >
                     <span
-                      className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                      className={`inline-block h-3 w-3 rounded-full bg-white transition-transform ${
                         showCompleted ? '-translate-x-3.5' : '-translate-x-0.5'
                       }`}
                     />
                   </span>
-                  <span>نمایش انجام‌شده‌ها ({data.summary.completedCount})</span>
+                  <span>انجام‌شده‌ها ({data.summary.completedCount})</span>
                 </button>
 
-                {/* Copy Standup Summary Button */}
-                <button
-                  type="button"
-                  onClick={handleCopyStandup}
-                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer mr-auto ${
-                    standupCopied
-                      ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {standupCopied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" />
-                      <span>خلاصه کپی شد</span>
-                    </>
-                  ) : (
-                    <>
-                      <ClipboardCopy className="w-3.5 h-3.5" />
-                      <span>کپی خلاصه استندآپ</span>
-                    </>
+                {/* End-Aligned Secondary Actions Group */}
+                <div className="ms-auto flex items-center gap-1.5">
+                  {canCollapseGroups && (
+                    <button
+                      type="button"
+                      onClick={handleCollapseOrExpandAll}
+                      aria-label={allGroupsCollapsed ? 'باز کردن همه بخش‌ها' : 'بستن همه بخش‌ها'}
+                      title={allGroupsCollapsed ? 'باز کردن همه بخش‌ها' : 'بستن همه بخش‌ها'}
+                      className="h-9 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium rounded-[8px] mp-control whitespace-nowrap cursor-pointer"
+                    >
+                      {allGroupsCollapsed ? (
+                        <>
+                          <ChevronsUpDown className="w-3.5 h-3.5" />
+                          <span className="hidden 2xl:inline">باز کردن همه</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronsDownUp className="w-3.5 h-3.5" />
+                          <span className="hidden 2xl:inline">بستن همه</span>
+                        </>
+                      )}
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyStandup}
+                    aria-label="کپی خلاصه استندآپ"
+                    title="کپی خلاصه وضعیت تیم برای استندآپ (Markdown)"
+                    className={`h-9 inline-flex items-center gap-1.5 px-2.5 text-xs font-medium rounded-[8px] border transition-colors whitespace-nowrap cursor-pointer ${
+                      standupCopied ? 'sem-emerald' : 'mp-control'
+                    }`}
+                  >
+                    {standupCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>کپی شد</span>
+                      </>
+                    ) : (
+                      <>
+                        <ClipboardCopy className="w-3.5 h-3.5" />
+                        <span className="hidden xl:inline">خلاصه استندآپ</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </section>
 
-              {/* Active Filters Summary Bar */}
+              {/* Quiet Active Filters Strip */}
               {hasActiveFilters && (
-                <div className="px-3.5 py-2 rounded-lg bg-slate-100/80 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap text-xs text-slate-600 dark:text-slate-400">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                <div className="px-3 py-1.5 rounded-[8px] bg-[var(--surface-elevated)]/70 border border-[var(--border-subtle)] flex items-center justify-between gap-2.5 flex-wrap text-xs text-[var(--text-secondary)]">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[11.5px] font-medium text-[var(--text-muted)]">
                       فیلترهای فعال:
                     </span>
                     {actionFilter !== 'active' && (
                       <button
                         type="button"
                         onClick={() => setActionFilter('active')}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer hover:border-rose-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
                       >
                         <span>
                           {actionFilter === 'code_review'
@@ -2070,77 +2352,100 @@ export default function App() {
                                 ? 'بک‌لاگ و مسدود'
                                 : 'همه'}
                         </span>
-                        <X className="w-3 h-3 text-slate-400" />
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
                       </button>
                     )}
                     {selectedRepoId && (
                       <button
                         type="button"
                         onClick={() => setSelectedRepoId(null)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer hover:border-rose-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
                       >
-                        <span dir="ltr" className="font-mono">
-                          {data.repositories.find((r) => r.id === selectedRepoId)?.name}
-                        </span>
-                        <X className="w-3 h-3 text-slate-400" />
+                        <bdi dir="ltr" className="font-mono">
+                          {resolveShortRepoName(
+                            data.repositories.find((r) => r.id === selectedRepoId)?.name || '',
+                            shortRepoNames,
+                          )}
+                        </bdi>
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
                       </button>
                     )}
                     {selectedPersonId && (
                       <button
                         type="button"
                         onClick={() => setSelectedPersonId(null)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer hover:border-rose-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
                       >
                         <span>
                           {peopleRoster.find((p) => p.person.id === selectedPersonId)?.person
                             .displayName || 'فرد انتخاب‌شده'}
                         </span>
-                        <X className="w-3 h-3 text-slate-400" />
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
                       </button>
                     )}
                     {priorityFilter !== 'all' && (
                       <button
                         type="button"
                         onClick={() => setPriorityFilter('all')}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 cursor-pointer hover:border-rose-300"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
                       >
                         <span>{priorityFilter === 'bug' ? 'باگ' : priorityFilter}</span>
-                        <X className="w-3 h-3 text-slate-400" />
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
+                      </button>
+                    )}
+                    {searchQuery.trim() !== '' && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
+                      >
+                        <span>جستجو: «{searchQuery.trim()}»</span>
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
+                      </button>
+                    )}
+                    {showCompleted && (
+                      <button
+                        type="button"
+                        onClick={() => setShowCompleted(false)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[var(--surface-primary)] border border-[var(--border-default)] text-[var(--text-primary)] cursor-pointer hover:border-[var(--sem-coral-border)] transition-colors"
+                      >
+                        <span>شامل انجام‌شده‌ها</span>
+                        <X className="w-3 h-3 text-[var(--text-muted)]" />
                       </button>
                     )}
                   </div>
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="text-blue-600 dark:text-blue-400 hover:underline font-medium whitespace-nowrap cursor-pointer"
+                    className="text-[11.5px] text-[var(--accent-primary)] hover:underline font-medium whitespace-nowrap cursor-pointer"
                   >
-                    پاک کردن همه فیلترها
+                    پاک کردن همه
                   </button>
                 </div>
               )}
 
-              {/* Active View Body */}
+              {/* Primary Actionable Views */}
               {filteredItems.length === 0 &&
               externalDependentItemsForPerson.length === 0 &&
               viewMode !== 'repos' ? (
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-16 px-6 text-center space-y-3">
-                  <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                <div className="mp-panel rounded-[12px] py-14 px-6 text-center space-y-2.5">
+                  <CheckCircle2 className="w-7 h-7 sem-text-emerald mx-auto" />
+                  <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
                     {hasActiveFilters
                       ? 'هیچ موردی با فیلتر فعلی پیدا نشد'
                       : 'هیچ مورد فعال در انتظاری وجود ندارد'}
                   </h2>
-                  <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                  <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto leading-6">
                     {hasActiveFilters
                       ? 'فیلترها یا عبارت جستجو را تغییر دهید تا سایر ایشوهای پروژه نمایش داده شوند.'
                       : 'در حال حاضر هیچ ایشو یا کد ریویوی فعالی در انتظار اقدام نیست.'}
                   </p>
                   {hasActiveFilters && (
-                    <div className="pt-2">
+                    <div className="pt-1.5">
                       <button
                         type="button"
                         onClick={resetFilters}
-                        className="px-4 py-2 text-xs font-medium text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 rounded-lg transition-colors cursor-pointer"
+                        className="px-4 py-2 text-xs font-medium rounded-[8px] bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white dark:text-[#0B1017] transition-colors cursor-pointer"
                       >
                         بازگشت به نمای فعال‌ها
                       </button>
@@ -2152,6 +2457,7 @@ export default function App() {
                   items={filteredItems}
                   allPendingItems={data.items}
                   externalDependentItems={externalDependentItemsForPerson}
+                  shortRepoNames={shortRepoNames}
                   density={density}
                   currentMeId={currentMeId}
                   collapsedGroups={collapsedGroups}
@@ -2168,6 +2474,7 @@ export default function App() {
               ) : viewMode === 'waiting_for' ? (
                 <WaitingForView
                   items={filteredItems}
+                  shortRepoNames={shortRepoNames}
                   density={density}
                   currentMeId={currentMeId}
                   collapsedGroups={collapsedGroups}
@@ -2184,6 +2491,7 @@ export default function App() {
                 <RepoMatrixView
                   repositories={visibleRepos}
                   items={filteredItems}
+                  shortRepoNames={shortRepoNames}
                   density={density}
                   collapsedGroups={collapsedGroups}
                   onToggleGroup={handleToggleGroup}
@@ -2200,6 +2508,7 @@ export default function App() {
               ) : (
                 <AllItemsTableView
                   items={filteredItems}
+                  shortRepoNames={shortRepoNames}
                   density={density}
                   onSelectItem={setSelectedItem}
                   onSelectItemById={(id) => {

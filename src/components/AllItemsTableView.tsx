@@ -22,6 +22,7 @@ import {
   formatShortDuration,
   getWaitingAgeHours,
   isSafeExternalUrl,
+  resolveShortRepoName,
 } from '../utils/formatters';
 import {
   extractItemMeta,
@@ -33,6 +34,7 @@ import { PersonAvatar } from './PersonAvatar';
 
 interface AllItemsTableViewProps {
   items: TrackedItem[];
+  shortRepoNames: Map<string, string>;
   density: DensityMode;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
@@ -50,7 +52,13 @@ interface HoverPreviewState {
   placement: 'below' | 'above';
 }
 
-function TableRowHoverPreview({ preview }: { preview: HoverPreviewState | null }) {
+function TableRowHoverPreview({
+  preview,
+  shortRepoNames,
+}: {
+  preview: HoverPreviewState | null;
+  shortRepoNames: Map<string, string>;
+}) {
   if (typeof document === 'undefined') return null;
 
   return createPortal(
@@ -71,9 +79,9 @@ function TableRowHoverPreview({ preview }: { preview: HoverPreviewState | null }
             ...(preview.top !== null ? { top: preview.top } : {}),
             ...(preview.bottom !== null ? { bottom: preview.bottom } : {}),
           }}
-          className="pointer-events-none z-40 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm shadow-xl shadow-slate-900/12 dark:shadow-black/60 overflow-hidden"
+          className="pointer-events-none z-40 rounded-[12px] mp-popover overflow-hidden"
         >
-          <HoverPreviewBody item={preview.item} />
+          <HoverPreviewBody item={preview.item} shortRepoNames={shortRepoNames} />
         </motion.div>
       )}
     </AnimatePresence>,
@@ -81,7 +89,13 @@ function TableRowHoverPreview({ preview }: { preview: HoverPreviewState | null }
   );
 }
 
-function HoverPreviewBody({ item }: { item: TrackedItem }) {
+function HoverPreviewBody({
+  item,
+  shortRepoNames,
+}: {
+  item: TrackedItem;
+  shortRepoNames: Map<string, string>;
+}) {
   const meta = PENDING_KIND_META[item.pendingKind];
   const sla = getSlaBadgeInfo(item.waitingSince, item.pendingCategory, item.pendingKind);
 
@@ -96,27 +110,27 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
   const displayPrs = openPrs.length > 0 ? openPrs : item.linkedPrs;
 
   return (
-    <div dir="rtl" className="text-right">
-      <div className="px-4 py-3 border-b border-slate-200/70 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-start justify-between gap-4">
+    <div dir="rtl" className="text-start">
+      <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70 flex items-start justify-between gap-4">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center gap-2 flex-wrap">
             <PriorityChips item={item} />
             {item.number !== null && (
-              <span
+              <bdi
                 dir="ltr"
-                className="font-mono text-xs text-slate-400 dark:text-slate-400 tabular-nums shrink-0"
+                className="font-mono text-xs text-[var(--text-muted)] tabular-nums shrink-0"
               >
                 {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
-              </span>
+              </bdi>
             )}
-            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+            <span className="text-[14px] font-[600] text-[var(--text-primary)] leading-snug">
               {item.title}
             </span>
           </div>
-          <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 dark:text-slate-400">
-            <span dir="ltr" className="font-mono text-slate-700 dark:text-slate-300 font-medium">
+          <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--text-muted)]">
+            <bdi dir="ltr" className="font-mono text-[var(--text-secondary)] font-medium">
               {item.repoName}
-            </span>
+            </bdi>
             {item.projectStatus && (
               <>
                 <span aria-hidden="true">·</span>
@@ -126,26 +140,30 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
             {item.waitingSummary && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="text-slate-600 dark:text-slate-300">{item.waitingSummary}</span>
+                <span className="text-[var(--text-secondary)]">{item.waitingSummary}</span>
               </>
             )}
           </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0 pt-0.5">
-          <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${meta.badgeClass}`}>
+          <span className={`px-2 py-0.5 rounded-[6px] text-[11px] font-medium whitespace-nowrap ${meta.badgeClass}`}>
             {meta.label}
           </span>
-          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] tabular-nums whitespace-nowrap ${sla.badgeClass}`}>
+          <span
+            className={`inline-flex items-center gap-1 font-mono text-[11px] tabular-nums whitespace-nowrap ${
+              sla.tier === 'urgent' ? `px-2 py-0.5 rounded-[6px] ${sla.badgeClass}` : sla.badgeClass
+            }`}
+          >
             <Clock className="w-3 h-3" />
-            <span dir="ltr">{formatShortDuration(item.waitingSince)}</span>
+            <bdi dir="ltr">{formatShortDuration(item.waitingSince)}</bdi>
           </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-12 divide-x divide-slate-200/70 dark:divide-slate-800 text-xs">
+      <div className="grid grid-cols-12 divide-x divide-[var(--border-subtle)] text-xs">
         <div className="col-span-3 p-3.5 space-y-2">
-          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] font-semibold text-[var(--text-muted)]">
             مسئول اقدام
           </div>
           {directActions.length > 0 ? (
@@ -154,7 +172,7 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
                 <li key={act.id} className="flex items-center justify-between gap-2 min-w-0">
                   <div className="flex items-center gap-1.5 min-w-0">
                     {act.actor && <PersonAvatar person={act.actor} size="xs" />}
-                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                    <span className="font-medium text-[var(--text-primary)] truncate">
                       {act.actor ? act.actor.displayName : 'تعیین نشده'}
                     </span>
                   </div>
@@ -169,7 +187,7 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
               {item.waitingOn.slice(0, 3).map((person) => (
                 <li key={person.id} className="flex items-center gap-1.5">
                   <PersonAvatar person={person} size="xs" />
-                  <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                  <span className="font-medium text-[var(--text-primary)] truncate">
                     {person.displayName}
                   </span>
                 </li>
@@ -180,19 +198,19 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
               {externalEntries.slice(0, 3).map((ext) => (
                 <li key={ext.id} className="flex items-center gap-1.5 min-w-0">
                   {ext.person && <PersonAvatar person={ext.person} size="xs" />}
-                  <span className="font-medium text-indigo-700 dark:text-indigo-400 truncate">
+                  <span className="font-medium sem-text-violet truncate">
                     {ext.person ? ext.person.displayName : 'تعیین‌نشده'}
                   </span>
                 </li>
               ))}
             </ul>
           ) : (
-            <div className="text-slate-400">—</div>
+            <div className="text-[var(--text-faint)]">—</div>
           )}
         </div>
 
         <div className="col-span-2 p-3.5 space-y-2">
-          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] font-semibold text-[var(--text-muted)]">
             منتظر نتیجه
           </div>
           {item.requestersWaiting.length > 0 ? (
@@ -200,19 +218,19 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
               {item.requestersWaiting.slice(0, 3).map((person) => (
                 <div key={person.id} className="flex items-center gap-1.5 min-w-0">
                   <PersonAvatar person={person} size="xs" />
-                  <span className="text-slate-700 dark:text-slate-200 font-medium truncate">
+                  <span className="text-[var(--text-secondary)] font-medium truncate">
                     {person.displayName}
                   </span>
                 </div>
               ))}
             </div>
           ) : (
-            <div className="text-slate-400">—</div>
+            <div className="text-[var(--text-faint)]">—</div>
           )}
         </div>
 
         <div className="col-span-4 p-3.5 space-y-2">
-          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] font-semibold text-[var(--text-muted)]">
             پیش‌نیازها و وابستگی‌ها
           </div>
           {item.prerequisites.length > 0 ? (
@@ -223,13 +241,13 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
                 return (
                   <li key={prereq.id} className="flex items-start gap-1.5 min-w-0">
                     {isDone ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      <CheckCircle2 className="w-3.5 h-3.5 sem-text-emerald shrink-0 mt-0.5" />
                     ) : isOpen ? (
-                      <CircleAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <CircleAlert className="w-3.5 h-3.5 sem-text-amber shrink-0 mt-0.5" />
                     ) : (
-                      <Circle className="w-3 h-3 text-slate-400 shrink-0 mt-0.5" />
+                      <Circle className="w-3 h-3 text-[var(--text-faint)] shrink-0 mt-0.5" />
                     )}
-                    <span className={`truncate ${isDone ? 'text-slate-400 line-through' : 'text-slate-700 dark:text-slate-200'}`}>
+                    <span className={`truncate ${isDone ? 'text-[var(--text-muted)] line-through' : 'text-[var(--text-secondary)]'}`}>
                       {prereq.label}
                     </span>
                   </li>
@@ -237,11 +255,11 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
               })}
             </ul>
           ) : (
-            <div className="text-slate-400">پیش‌نیازی ثبت نشده</div>
+            <div className="text-[var(--text-faint)]">پیش‌نیازی ثبت نشده</div>
           )}
 
           {(item.blockingItems ?? []).length > 0 && (
-            <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800 flex items-center gap-1.5 flex-wrap text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="pt-1 border-t border-[var(--border-subtle)] flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--text-muted)]">
               <Link2 className="w-3 h-3 shrink-0" />
               <span>مسدودکننده {item.blockingItems!.length} مورد</span>
             </div>
@@ -249,27 +267,27 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
         </div>
 
         <div className="col-span-3 p-3.5 space-y-2">
-          <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <div className="text-[11px] font-semibold text-[var(--text-muted)]">
             PR مرتبط
           </div>
           {displayPrs.length > 0 ? (
             <ul className="space-y-1.5">
               {displayPrs.slice(0, 2).map((pr) => (
                 <li key={pr.id} className="space-y-0.5 min-w-0">
-                  <div className="flex items-center gap-1 font-mono text-slate-700 dark:text-slate-200 font-medium">
-                    <GitPullRequest className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span dir="ltr">
-                      {formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request')}
-                    </span>
+                  <div className="flex items-center gap-1 font-mono text-[var(--text-primary)] font-medium">
+                    <GitPullRequest className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                    <bdi dir="ltr">
+                      {formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request', shortRepoNames)}
+                    </bdi>
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  <div className="text-[11px] text-[var(--text-muted)] truncate">
                     {pr.title}
                   </div>
                 </li>
               ))}
             </ul>
           ) : (
-            <div className="text-slate-400">—</div>
+            <div className="text-[var(--text-faint)]">—</div>
           )}
         </div>
       </div>
@@ -279,6 +297,7 @@ function HoverPreviewBody({ item }: { item: TrackedItem }) {
 
 export function AllItemsTableView({
   items,
+  shortRepoNames,
   density,
   onSelectItem,
   onSelectItemById,
@@ -321,7 +340,6 @@ export function AllItemsTableView({
       }
     } else {
       setSortKey(key);
-      // Wait duration defaults to longest waiting first (desc hours = oldest timestamp)
       setSortDir(key === 'wait' ? 'desc' : 'asc');
     }
   };
@@ -395,36 +413,19 @@ export function AllItemsTableView({
       return <ArrowUpDown className="w-3 h-3 opacity-45 shrink-0" />;
     }
     return sortDir === 'asc' ? (
-      <ArrowUp className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+      <ArrowUp className="w-3 h-3 text-[var(--accent-primary)] shrink-0" />
     ) : (
-      <ArrowDown className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+      <ArrowDown className="w-3 h-3 text-[var(--accent-primary)] shrink-0" />
     );
   };
 
-  const cellPadY = density === 'compact' ? 'py-2' : 'py-3';
+  const cellPadY = density === 'compact' ? 'py-2' : 'py-2.5';
 
   return (
     <div className="space-y-3">
-      <div className="px-1 flex items-center justify-between gap-3 flex-wrap text-xs text-slate-500 dark:text-slate-400">
-        <span>
-          نمای جدولی کامل با تفکیک{' '}
-          <strong className="font-semibold text-slate-800 dark:text-slate-200">
-            مسئول اقدام
-          </strong>{' '}
-          و{' '}
-          <strong className="font-semibold text-slate-800 dark:text-slate-200">
-            شخص منتظر نتیجه
-          </strong>{' '}
-          — برای مرتب‌سازی روی سرستون‌های اولویت، ریپو یا مدت انتظار کلیک کنید.
-        </span>
-        <span className="font-mono tabular-nums text-slate-400">
-          {sortedItems.length} مورد
-        </span>
-      </div>
-
       {/* Mobile Card-List Fallback (< 768px) */}
-      <div className="md:hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+      <div className="md:hidden mp-panel rounded-[12px] overflow-hidden">
+        <ul className="divide-y divide-[var(--border-subtle)]">
           {sortedItems.map((item) => {
             const openPr =
               item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
@@ -438,6 +439,7 @@ export function AllItemsTableView({
                         item.repoName,
                         openPr.number,
                         'pull_request',
+                        shortRepoNames,
                       ),
                       url: openPr.url,
                       title: openPr.title,
@@ -450,35 +452,31 @@ export function AllItemsTableView({
                 key={`mobile-tbl-${item.id}`}
                 item={item}
                 prLinks={prLinks}
+                shortRepoNames={shortRepoNames}
                 density={density}
                 onSelectItem={onSelectItem}
                 onSelectItemById={onSelectItemById}
                 metadataRow={
-                  <>
-                    <span
-                      dir="ltr"
-                      className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium"
-                    >
-                      {item.repoName}
-                    </span>
-                    {item.waitingOn.length > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 font-medium">
+                  item.waitingOn.length > 0 || item.requestersWaiting.length > 0 ? (
+                    <>
+                      {item.waitingOn.length > 0 && (
+                        <span className="inline-flex items-center gap-1 text-[var(--text-secondary)] font-medium">
                           <PersonAvatar person={item.waitingOn[0]} size="xs" />
                           <span>{item.waitingOn.map((p) => p.displayName).join('، ')}</span>
                         </span>
-                      </>
-                    )}
-                    {item.requestersWaiting.length > 0 && (
-                      <>
-                        <span aria-hidden="true">·</span>
+                      )}
+                      {item.waitingOn.length > 0 && item.requestersWaiting.length > 0 && (
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">
+                          ·
+                        </span>
+                      )}
+                      {item.requestersWaiting.length > 0 && (
                         <span>
                           منتظر: {item.requestersWaiting.map((p) => p.displayName).join('، ')}
                         </span>
-                      </>
-                    )}
-                  </>
+                      )}
+                    </>
+                  ) : undefined
                 }
               />
             );
@@ -486,16 +484,16 @@ export function AllItemsTableView({
         </ul>
       </div>
 
-      {/* Desktop & Tablet Table (>= 768px) — 7 purposeful columns, sticky first column */}
+      {/* Desktop & Tablet Table (>= 768px) */}
       <div
         ref={tableContainerRef}
         onMouseLeave={hidePreview}
-        className="hidden md:block bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+        className="hidden md:block mp-panel rounded-[12px] overflow-hidden"
       >
         <div className="overflow-x-auto">
-          <table className="w-full text-right border-collapse">
+          <table className="w-full text-start border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/80 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--surface-elevated)]/80 text-[12px] font-medium text-[var(--text-muted)]">
                 <th
                   scope="col"
                   aria-sort={
@@ -505,15 +503,15 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="sticky right-0 z-20 bg-slate-50 dark:bg-slate-900 py-3 px-4 font-semibold whitespace-nowrap min-w-[240px] max-w-[340px] shadow-[-1px_0_0_0_rgba(148,163,184,0.18)]"
+                  className="sticky start-0 z-20 bg-[var(--surface-elevated)] py-2.5 px-4 font-medium whitespace-nowrap min-w-[240px] max-w-[350px] shadow-[-1px_0_0_0_var(--border-subtle)]"
                 >
                   <button
                     type="button"
                     onClick={() => handleSortHeader('priority')}
-                    className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                     title="مرتب‌سازی بر اساس اولویت (P0 / P1 / باگ)"
                   >
-                    <span>ایشو / اولویت</span>
+                    <span>ایشو / اولویت ({sortedItems.length})</span>
                     {renderSortIcon('priority')}
                   </button>
                 </th>
@@ -526,27 +524,27 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="py-3 px-3 font-semibold whitespace-nowrap min-w-[125px] max-w-[170px]"
+                  className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[110px] max-w-[160px]"
                 >
                   <button
                     type="button"
                     onClick={() => handleSortHeader('repo')}
-                    className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                   >
                     <span>ریپازیتوری</span>
                     {renderSortIcon('repo')}
                   </button>
                 </th>
-                <th scope="col" className="py-3 px-3 font-semibold whitespace-nowrap">
+                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap">
                   وضعیت
                 </th>
-                <th scope="col" className="py-3 px-3 font-semibold whitespace-nowrap min-w-[130px] max-w-[180px]">
+                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[125px] max-w-[175px]">
                   مسئول اقدام
                 </th>
-                <th scope="col" className="py-3 px-3 font-semibold whitespace-nowrap min-w-[115px] max-w-[155px]">
+                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[115px] max-w-[155px]">
                   منتظر نتیجه
                 </th>
-                <th scope="col" className="py-3 px-3 font-semibold whitespace-nowrap min-w-[110px] max-w-[155px]">
+                <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap min-w-[110px] max-w-[155px]">
                   PR و وابستگی
                 </th>
                 <th
@@ -558,12 +556,12 @@ export function AllItemsTableView({
                         : 'descending'
                       : 'none'
                   }
-                  className="py-3 px-4 font-semibold whitespace-nowrap text-left"
+                  className="py-2.5 px-4 font-medium whitespace-nowrap text-end"
                 >
                   <button
                     type="button"
                     onClick={() => handleSortHeader('wait')}
-                    className="inline-flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer mr-auto"
+                    className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition-colors cursor-pointer ms-auto"
                     title="مرتب‌سازی بر اساس مدت انتظار"
                   >
                     <span>مدت انتظار</span>
@@ -574,7 +572,7 @@ export function AllItemsTableView({
             </thead>
             <tbody
               onMouseLeave={hidePreview}
-              className="divide-y divide-slate-200/80 dark:divide-slate-800/80 text-sm"
+              className="divide-y divide-[var(--border-subtle)] text-[13.5px]"
             >
               {sortedItems.map((item) => {
                 const meta = PENDING_KIND_META[item.pendingKind];
@@ -583,6 +581,8 @@ export function AllItemsTableView({
                   item.pendingCategory,
                   item.pendingKind,
                 );
+                const { priority } = extractItemMeta(item);
+                const isCritical = priority === 'P0' || item.pendingKind === 'blocked';
                 const openPrs = item.linkedPrs.filter((p) => p.state === 'OPEN');
                 const visiblePrs = openPrs.length > 0 ? openPrs : item.linkedPrs.slice(0, 1);
 
@@ -598,6 +598,7 @@ export function AllItemsTableView({
 
                 const openPrereqCount = item.prerequisites.filter((p) => p.status === 'open').length;
                 const blockingCount = (item.blockingItems ?? []).length;
+                const displayRepo = resolveShortRepoName(item.repoName, shortRepoNames);
 
                 return (
                   <tr
@@ -609,23 +610,25 @@ export function AllItemsTableView({
                       hidePreview();
                       onSelectItem(item);
                     }}
-                    className="group hover:bg-slate-50/90 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
+                    className={`group hover:bg-[var(--surface-hover)]/65 transition-colors duration-150 cursor-pointer ${
+                      isCritical ? 'bg-[var(--sem-coral-bg)]/30' : ''
+                    }`}
                   >
                     {/* Col 1 (Sticky): Issue / Priority / Title + GitHub Link */}
                     <td
-                      className={`sticky right-0 z-10 bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-slate-800/90 ${cellPadY} px-4 min-w-[240px] max-w-[340px] shadow-[-1px_0_0_0_rgba(148,163,184,0.14)]`}
+                      className={`sticky start-0 z-10 bg-[var(--surface-primary)] group-hover:bg-[var(--surface-hover)] ${cellPadY} px-4 min-w-[240px] max-w-[350px] shadow-[-1px_0_0_0_var(--border-subtle)] transition-colors duration-150`}
                     >
                       <div className="flex items-start justify-between gap-2 min-w-0">
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <PriorityChips item={item} />
+                          <div className="flex items-baseline gap-1.5 flex-wrap">
+                            <PriorityChips item={item} inline />
                             {item.number !== null && (
-                              <span
+                              <bdi
                                 dir="ltr"
-                                className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0"
+                                className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0"
                               >
                                 {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
-                              </span>
+                              </bdi>
                             )}
                             <button
                               type="button"
@@ -633,14 +636,14 @@ export function AllItemsTableView({
                                 hidePreview();
                                 onSelectItem(item);
                               }}
-                              className="text-right text-[13px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 truncate max-w-full cursor-pointer focus-visible:outline-none focus-visible:underline"
+                              className="text-start text-[13.5px] font-[550] text-[var(--text-primary)] group-hover:text-[var(--accent-primary)] truncate max-w-full cursor-pointer focus-visible:outline-none focus-visible:underline"
                               title={item.title}
                             >
                               {item.title}
                             </button>
                           </div>
                           {item.projectStatus && density === 'detailed' && (
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                            <div className="text-[11px] text-[var(--text-muted)] mt-0.5 truncate">
                               {item.projectStatus}
                             </div>
                           )}
@@ -651,7 +654,7 @@ export function AllItemsTableView({
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label={`باز کردن ${item.title} در گیتهاب`}
-                            className="p-1 rounded text-slate-400 opacity-70 group-hover:opacity-100 hover:text-slate-800 dark:hover:text-slate-200 transition-all shrink-0"
+                            className="p-1 rounded-[6px] text-[var(--text-faint)] opacity-70 group-hover:opacity-100 hover:text-[var(--accent-primary)] transition-all shrink-0"
                           >
                             <ArrowUpLeft className="w-3.5 h-3.5" />
                           </a>
@@ -659,34 +662,33 @@ export function AllItemsTableView({
                       </div>
                     </td>
 
-                    {/* Col 2: Repository (LTR clean truncation) */}
-                    <td className={`${cellPadY} px-3 min-w-[125px] max-w-[170px]`}>
+                    {/* Col 2: Repository */}
+                    <td className={`${cellPadY} px-3 min-w-[110px] max-w-[160px]`}>
                       <div
-                        dir="ltr"
                         title={item.repoName}
-                        className="font-mono text-xs text-slate-700 dark:text-slate-300 truncate text-left"
+                        className="font-mono text-[12px] text-[var(--text-secondary)] truncate text-left"
                       >
-                        {item.repoName}
+                        <bdi dir="ltr">{displayRepo}</bdi>
                       </div>
                     </td>
 
-                    {/* Col 3: Status Pill */}
+                    {/* Col 3: Status */}
                     <td className={`${cellPadY} px-3 whitespace-nowrap`}>
                       <span
                         title={meta.label}
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold ${meta.badgeClass}`}
+                        className={`inline-flex items-center px-1.5 py-[2px] rounded-[5px] text-[11px] font-medium ${meta.badgeClass}`}
                       >
                         {meta.shortLabel}
                       </span>
                     </td>
 
-                    {/* Col 4: Actor (Waiting On) */}
-                    <td className={`${cellPadY} px-3 min-w-[130px] max-w-[180px]`}>
+                    {/* Col 4: Actor */}
+                    <td className={`${cellPadY} px-3 min-w-[125px] max-w-[175px]`}>
                       {item.waitingOn.length > 0 ? (
                         <div className="flex items-center gap-1.5 min-w-0">
                           <PersonAvatar person={item.waitingOn[0]} size="xs" />
                           <span
-                            className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate"
+                            className="text-[12.5px] font-medium text-[var(--text-primary)] truncate"
                             title={item.waitingOn.map((p) => p.displayName).join('، ')}
                           >
                             {item.waitingOn[0].displayName}
@@ -699,7 +701,7 @@ export function AllItemsTableView({
                             <PersonAvatar person={uniqueExtPeople[0]} size="xs" />
                           )}
                           <span
-                            className="text-xs font-medium text-indigo-700 dark:text-indigo-400 truncate"
+                            className="text-[12.5px] font-medium sem-text-violet truncate"
                             title={
                               uniqueExtPeople.length > 0
                                 ? `در پیش‌نیاز: ${uniqueExtPeople.map((p) => p.displayName).join('، ')}`
@@ -712,7 +714,7 @@ export function AllItemsTableView({
                           </span>
                         </div>
                       ) : (
-                        <span className="text-xs text-slate-400 dark:text-slate-500">
+                        <span className="text-xs text-[var(--text-muted)]">
                           {item.pendingKind === 'completed'
                             ? '—'
                             : item.pendingKind === 'unassigned_review'
@@ -728,7 +730,7 @@ export function AllItemsTableView({
                         <div className="flex items-center gap-1.5 min-w-0">
                           <PersonAvatar person={item.requestersWaiting[0]} size="xs" />
                           <span
-                            className="text-xs text-slate-700 dark:text-slate-300 truncate"
+                            className="text-[12.5px] text-[var(--text-secondary)] truncate"
                             title={item.requestersWaiting.map((p) => p.displayName).join('، ')}
                           >
                             {item.requestersWaiting[0].displayName}
@@ -738,11 +740,11 @@ export function AllItemsTableView({
                           </span>
                         </div>
                       ) : (
-                        <span className="text-xs text-slate-400">—</span>
+                        <span className="text-xs text-[var(--text-faint)]">—</span>
                       )}
                     </td>
 
-                    {/* Col 6: Consolidated PR & Dependencies */}
+                    {/* Col 6: PR & Dependencies */}
                     <td className={`${cellPadY} px-3 min-w-[110px] max-w-[155px]`}>
                       <div className="flex flex-col gap-1 min-w-0">
                         {visiblePrs.length > 0 && (
@@ -754,40 +756,41 @@ export function AllItemsTableView({
                                 item.repoName,
                                 pr.number,
                                 'pull_request',
+                                shortRepoNames,
                               );
                               return isSafeExternalUrl(pr.url) ? (
                                 <a
                                   href={pr.url}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 tabular-nums truncate"
+                                  className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--accent-primary)] tabular-nums truncate"
                                   title={pr.title}
                                 >
-                                  <GitPullRequest className="w-3 h-3 shrink-0 text-slate-400" />
-                                  <span dir="ltr" className="truncate">
+                                  <GitPullRequest className="w-3 h-3 shrink-0 text-[var(--text-muted)]" />
+                                  <bdi dir="ltr" className="truncate">
                                     {prLabel}
-                                  </span>
+                                  </bdi>
                                 </a>
                               ) : (
-                                <span
+                                <bdi
                                   dir="ltr"
-                                  className="font-mono text-[11px] text-slate-500 tabular-nums truncate"
+                                  className="font-mono text-[11.5px] text-[var(--text-muted)] tabular-nums truncate"
                                 >
                                   {prLabel}
-                                </span>
+                                </bdi>
                               );
                             })()}
                             {visiblePrs.length > 1 && (
-                              <span className="font-mono text-[10px] text-slate-400 shrink-0 tabular-nums">
+                              <bdi dir="ltr" className="font-mono text-[10.5px] text-[var(--text-muted)] shrink-0 tabular-nums">
                                 +{visiblePrs.length - 1}
-                              </span>
+                              </bdi>
                             )}
                           </div>
                         )}
 
                         {(openPrereqCount > 0 || blockingCount > 0) && (
-                          <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                            <Link2 className="w-3 h-3 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+                            <Link2 className="w-3 h-3 sem-text-violet shrink-0" />
                             <span>
                               {openPrereqCount > 0 ? `${openPrereqCount} پیش‌نیاز` : ''}
                               {openPrereqCount > 0 && blockingCount > 0 ? ' · ' : ''}
@@ -799,23 +802,27 @@ export function AllItemsTableView({
                         {visiblePrs.length === 0 &&
                           openPrereqCount === 0 &&
                           blockingCount === 0 && (
-                            <span className="text-xs text-slate-400">—</span>
+                            <span className="text-xs text-[var(--text-faint)]">—</span>
                           )}
                       </div>
                     </td>
 
                     {/* Col 7: SLA Wait Duration */}
-                    <td className={`${cellPadY} px-4 whitespace-nowrap text-left`}>
+                    <td className={`${cellPadY} px-4 whitespace-nowrap text-end`}>
                       <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] tabular-nums ${sla.badgeClass}`}
+                        className={`inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums ${
+                          sla.tier === 'urgent'
+                            ? `px-1.5 py-[2px] rounded-[5px] ${sla.badgeClass}`
+                            : sla.badgeClass
+                        }`}
                         title={`${sla.label} · ${formatRelativePersianTime(item.waitingSince)}`}
                       >
                         {sla.tier === 'urgent' ? (
                           <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
                         ) : (
-                          <Clock className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
+                          <Clock className="w-3 h-3 shrink-0 opacity-65" aria-hidden="true" />
                         )}
-                        <span dir="ltr">{sla.durationText}</span>
+                        <bdi dir="ltr">{sla.durationText}</bdi>
                       </span>
                     </td>
                   </tr>
@@ -826,7 +833,7 @@ export function AllItemsTableView({
         </div>
       </div>
 
-      <TableRowHoverPreview preview={hoverPreview} />
+      <TableRowHoverPreview preview={hoverPreview} shortRepoNames={shortRepoNames} />
     </div>
   );
 }

@@ -1,10 +1,16 @@
 import { useEffect, useId, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Check,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  ClipboardCopy,
+  LayoutList,
   LogOut,
   Moon,
   Pause,
   Play,
+  Rows3,
   Sun,
   UserCheck,
   Volume2,
@@ -12,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import type { PersonInfo, ProjectRepo } from '../types';
+import { resolveShortRepoName } from '../utils/formatters';
+import type { DensityMode, PriorityFilter, SortMode } from '../utils/itemMeta';
 import { PersonAvatar } from './PersonAvatar';
 
 export interface PersonRosterEntry {
@@ -22,6 +30,7 @@ export interface PersonRosterEntry {
 
 interface DashboardSidebarContentProps {
   repositories: ProjectRepo[];
+  shortRepoNames: Map<string, string>;
   totalActivePending: number;
   peopleRoster: PersonRosterEntry[];
   selectedRepoId: string | null;
@@ -31,6 +40,24 @@ interface DashboardSidebarContentProps {
   onSelectPerson: (personId: string | null) => void;
   onChangeCurrentMe: (personId: string | null) => void;
   showMobileControls?: boolean;
+  // Secondary mobile filter & view controls (rendered inside bottom sheet / mobile drawer)
+  priorityFilter?: PriorityFilter;
+  onChangePriorityFilter?: (next: PriorityFilter) => void;
+  sortMode?: SortMode;
+  onChangeSortMode?: (next: SortMode) => void;
+  density?: DensityMode;
+  onChangeDensity?: (next: DensityMode) => void;
+  showCompleted?: boolean;
+  completedCount?: number;
+  onToggleShowCompleted?: () => void;
+  canCollapseGroups?: boolean;
+  allGroupsCollapsed?: boolean;
+  onCollapseOrExpandAll?: () => void;
+  standupCopied?: boolean;
+  onCopyStandup?: () => void;
+  hasActiveFilters?: boolean;
+  onResetFilters?: () => void;
+  // Utility controls
   autoSyncEnabled?: boolean;
   secondsUntilSync?: number;
   onToggleAutoSync?: () => void;
@@ -44,6 +71,7 @@ interface DashboardSidebarContentProps {
 
 export function DashboardSidebarContent({
   repositories,
+  shortRepoNames,
   totalActivePending,
   peopleRoster,
   selectedRepoId,
@@ -53,6 +81,22 @@ export function DashboardSidebarContent({
   onSelectPerson,
   onChangeCurrentMe,
   showMobileControls = false,
+  priorityFilter = 'all',
+  onChangePriorityFilter,
+  sortMode = 'oldest_waiting',
+  onChangeSortMode,
+  density = 'detailed',
+  onChangeDensity,
+  showCompleted = false,
+  completedCount = 0,
+  onToggleShowCompleted,
+  canCollapseGroups = false,
+  allGroupsCollapsed = false,
+  onCollapseOrExpandAll,
+  standupCopied = false,
+  onCopyStandup,
+  hasActiveFilters = false,
+  onResetFilters,
   autoSyncEnabled = true,
   secondsUntilSync = 30,
   onToggleAutoSync,
@@ -63,7 +107,6 @@ export function DashboardSidebarContent({
   authMode,
   onLogout,
 }: DashboardSidebarContentProps) {
-  // Pin "currentMeId" to the top of the roster for quick access
   const sortedRoster = currentMeId
     ? [...peopleRoster].sort((a, b) => {
         if (a.person.id === currentMeId) return -1;
@@ -74,61 +117,240 @@ export function DashboardSidebarContent({
 
   return (
     <div className="flex flex-col justify-between gap-6 h-full">
-      <div className="space-y-6">
-        {/* Mobile-only "من کی‌ام؟" selector inside drawer */}
-        {showMobileControls && peopleRoster.length > 0 && (
+      <div className="space-y-5">
+        {/* Mobile-only Identity & Secondary Filters inside Bottom Sheet */}
+        {showMobileControls && (
           <section
-            aria-label="هویت من"
-            className="pb-4 border-b border-slate-200 dark:border-slate-800 space-y-2"
+            aria-label="فیلترهای پیشرفته و تنظیمات نمایش"
+            className="pb-4 border-b border-[var(--border-subtle)] space-y-3.5"
           >
-            <label
-              htmlFor="mobile-me-select"
-              className="px-1 flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300"
-            >
-              <UserCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span>من کی‌ام؟</span>
-            </label>
-            <select
-              id="mobile-me-select"
-              value={currentMeId || ''}
-              onChange={(e) => onChangeCurrentMe(e.target.value || null)}
-              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500 cursor-pointer"
-            >
-              <option value="">انتخاب عضو تیم...</option>
-              {peopleRoster.map((entry) => (
-                <option key={entry.person.id} value={entry.person.id}>
-                  {entry.person.displayName}
-                </option>
-              ))}
-            </select>
+            {peopleRoster.length > 0 && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="mobile-me-select"
+                  className="px-0.5 flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]"
+                >
+                  <UserCheck className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  <span>هویت من (پین در بالای لیست)</span>
+                </label>
+                <select
+                  id="mobile-me-select"
+                  value={currentMeId || ''}
+                  onChange={(e) => onChangeCurrentMe(e.target.value || null)}
+                  className="w-full px-3 py-2 text-[13px] rounded-[8px] mp-input cursor-pointer"
+                >
+                  <option value="">انتخاب عضو تیم...</option>
+                  {peopleRoster.map((entry) => (
+                    <option key={entry.person.id} value={entry.person.id}>
+                      {entry.person.displayName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2.5">
+              {onChangePriorityFilter && (
+                <div className="space-y-1">
+                  <label
+                    htmlFor="mobile-priority-select"
+                    className="block px-0.5 text-[11.5px] font-medium text-[var(--text-muted)]"
+                  >
+                    اولویت و نوع
+                  </label>
+                  <select
+                    id="mobile-priority-select"
+                    value={priorityFilter}
+                    onChange={(e) => onChangePriorityFilter(e.target.value as PriorityFilter)}
+                    className="w-full px-2.5 py-2 text-xs rounded-[8px] mp-input cursor-pointer"
+                  >
+                    <option value="all">همه اولویت‌ها</option>
+                    <option value="P0">فقط P0 (بحرانی)</option>
+                    <option value="P1">فقط P1 (بالا)</option>
+                    <option value="P2">فقط P2 (متوسط)</option>
+                    <option value="bug">فقط باگ‌ها</option>
+                  </select>
+                </div>
+              )}
+
+              {onChangeSortMode && (
+                <div className="space-y-1">
+                  <label
+                    htmlFor="mobile-sort-select"
+                    className="block px-0.5 text-[11.5px] font-medium text-[var(--text-muted)]"
+                  >
+                    مرتب‌سازی
+                  </label>
+                  <select
+                    id="mobile-sort-select"
+                    value={sortMode}
+                    onChange={(e) => onChangeSortMode(e.target.value as SortMode)}
+                    className="w-full px-2.5 py-2 text-xs rounded-[8px] mp-input cursor-pointer"
+                  >
+                    <option value="oldest_waiting">قدیمی‌ترین انتظار</option>
+                    <option value="priority">اولویت (P0 اول)</option>
+                    <option value="recent_updated">جدیدترین تغییر</option>
+                    <option value="repo">بر اساس ریپازیتوری</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              {onChangeDensity && (
+                <div
+                  role="group"
+                  aria-label="تراکم نمایش"
+                  className="inline-flex items-center p-0.5 rounded-[8px] bg-[var(--surface-inset)] border border-[var(--border-subtle)]"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={density === 'detailed'}
+                    onClick={() => onChangeDensity('detailed')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-[6px] transition-colors cursor-pointer ${
+                      density === 'detailed'
+                        ? 'bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <LayoutList className="w-3.5 h-3.5" />
+                    <span>کامل</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={density === 'compact'}
+                    onClick={() => onChangeDensity('compact')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-[6px] transition-colors cursor-pointer ${
+                      density === 'compact'
+                        ? 'bg-[var(--surface-primary)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Rows3 className="w-3.5 h-3.5" />
+                    <span>فشرده</span>
+                  </button>
+                </div>
+              )}
+
+              {onToggleShowCompleted && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showCompleted}
+                  onClick={onToggleShowCompleted}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-[8px] border transition-colors cursor-pointer tabular-nums ${
+                    showCompleted
+                      ? 'sem-emerald'
+                      : 'mp-control'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                      showCompleted ? 'bg-[var(--accent-secondary)]' : 'bg-[var(--border-strong)]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3 w-3 rounded-full bg-white transition-transform ${
+                        showCompleted ? '-translate-x-3.5' : '-translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                  <span>انجام‌شده‌ها ({completedCount})</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              {onCopyStandup && (
+                <button
+                  type="button"
+                  onClick={onCopyStandup}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-[8px] border transition-colors cursor-pointer whitespace-nowrap ${
+                    standupCopied ? 'sem-emerald' : 'mp-control'
+                  }`}
+                >
+                  {standupCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>خلاصه کپی شد</span>
+                    </>
+                  ) : (
+                    <>
+                      <ClipboardCopy className="w-3.5 h-3.5" />
+                      <span>کپی خلاصه استندآپ</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {canCollapseGroups && onCollapseOrExpandAll && (
+                <button
+                  type="button"
+                  onClick={onCollapseOrExpandAll}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-[8px] mp-control cursor-pointer whitespace-nowrap"
+                >
+                  {allGroupsCollapsed ? (
+                    <>
+                      <ChevronsUpDown className="w-3.5 h-3.5" />
+                      <span>باز کردن همه</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsDownUp className="w-3.5 h-3.5" />
+                      <span>بستن همه</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {hasActiveFilters && onResetFilters && (
+                <button
+                  type="button"
+                  onClick={onResetFilters}
+                  className="w-full py-1.5 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                >
+                  پاک کردن همه فیلترها
+                </button>
+              )}
+            </div>
           </section>
         )}
 
         {/* Connected Repositories */}
-        <section aria-label="ریپازیتوری‌های متصل">
-          <div className="px-2 pb-2 flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <span>ریپازیتوری‌های متصل</span>
-            <span className="font-mono tabular-nums">{repositories.length}</span>
+        <section aria-label="ریپازیتوری‌ها">
+          <div className="px-2 pb-2 flex items-center justify-between text-[12px] font-medium text-[var(--text-muted)]">
+            <span>ریپازیتوری‌ها</span>
+            <span className="font-mono text-[11px] tabular-nums text-[var(--text-faint)]">
+              {repositories.length}
+            </span>
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             <button
               type="button"
               onClick={() => onSelectRepo(null)}
-              className={`w-full px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+              className={`w-full px-2.5 py-2 rounded-[8px] text-[12.5px] flex items-center justify-between gap-2 transition-colors duration-150 cursor-pointer ${
                 selectedRepoId === null
-                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-semibold'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)] font-semibold'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]/70 hover:text-[var(--text-primary)]'
               }`}
             >
               <span>همه ریپازیتوری‌ها</span>
-              <span className="font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700/70 text-slate-700 dark:text-slate-200">
+              <span
+                className={`font-mono tabular-nums text-[11.5px] ${
+                  selectedRepoId === null
+                    ? 'text-[var(--accent-primary)] font-semibold'
+                    : 'text-[var(--text-muted)]'
+                }`}
+              >
                 {totalActivePending}
               </span>
             </button>
 
             {repositories.map((repo) => {
               const active = selectedRepoId === repo.id;
+              const shortLabel = resolveShortRepoName(repo.name, shortRepoNames);
               const totalRepoItems =
                 repo.pendingCount + repo.backlogCount + repo.completedCount;
               const completionPct =
@@ -142,28 +364,30 @@ export function DashboardSidebarContent({
                   type="button"
                   onClick={() => onSelectRepo(active ? null : repo.id)}
                   title={`${repo.name} — ${repo.pendingCount} فعال · ${repo.completedCount} از ${totalRepoItems} انجام‌شده (${completionPct}%)`}
-                  className={`w-full px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer text-right space-y-1.5 ${
+                  className={`group w-full px-2.5 py-2 rounded-[8px] text-[12.5px] transition-colors duration-150 cursor-pointer text-start space-y-1.5 ${
                     active
-                      ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 ring-1 ring-inset ring-blue-500/20'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]/70 hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 min-w-0">
-                    <span
+                    <bdi
                       dir="ltr"
-                      className={`font-mono text-[11.5px] truncate min-w-0 flex-1 text-left ${
-                        active ? 'font-semibold' : 'font-medium'
+                      className={`font-mono text-[12px] truncate min-w-0 flex-1 text-left ${
+                        active
+                          ? 'text-[var(--accent-primary)] font-semibold'
+                          : 'font-medium text-[var(--text-primary)]/90 group-hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {repo.name}
-                    </span>
+                      {shortLabel}
+                    </bdi>
                     <span
-                      className={`font-mono tabular-nums text-[11px] shrink-0 px-1.5 py-0.5 rounded ${
+                      className={`font-mono tabular-nums text-[11.5px] shrink-0 min-w-[20px] text-left ${
                         repo.pendingCount > 0
                           ? active
-                            ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 font-semibold'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium'
-                          : 'text-slate-400 dark:text-slate-500'
+                            ? 'text-[var(--accent-primary)] font-semibold'
+                            : 'text-[var(--text-primary)] font-medium'
+                          : 'text-[var(--text-faint)]'
                       }`}
                     >
                       {repo.pendingCount}
@@ -172,24 +396,24 @@ export function DashboardSidebarContent({
 
                   {totalRepoItems > 0 && (
                     <div className="flex items-center gap-2">
-                      <div className="flex-1 h-1 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                      <div className="flex-1 h-[3px] rounded-full bg-[var(--border-subtle)] overflow-hidden">
                         <div
-                          className={`h-full rounded-full transition-all duration-300 ${
+                          className={`h-full rounded-full transition-all duration-200 ${
                             completionPct === 100
-                              ? 'bg-emerald-500 dark:bg-emerald-400'
+                              ? 'bg-[var(--accent-secondary)]'
                               : active
-                                ? 'bg-blue-600 dark:bg-blue-400'
-                                : 'bg-slate-400 dark:bg-slate-500'
+                                ? 'bg-[var(--accent-primary)]'
+                                : 'bg-[var(--text-muted)]/60 group-hover:bg-[var(--text-secondary)]/70'
                           }`}
                           style={{ width: `${completionPct}%` }}
                         />
                       </div>
-                      <span
+                      <bdi
                         dir="ltr"
-                        className="font-mono text-[10px] tabular-nums text-slate-400 dark:text-slate-500 shrink-0"
+                        className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)] shrink-0 min-w-[30px] text-left"
                       >
                         {repo.completedCount}/{totalRepoItems}
-                      </span>
+                      </bdi>
                     </div>
                   )}
                 </button>
@@ -198,29 +422,29 @@ export function DashboardSidebarContent({
           </div>
         </section>
 
-        {/* Team Members with Unambiguous Aligned Columns (اقدام | منتظر) */}
+        {/* Team Members — Clean Aligned Columns */}
         <section
           aria-label="اعضای تیم"
-          className="pt-4 border-t border-slate-200 dark:border-slate-800"
+          className="pt-4 border-t border-[var(--border-subtle)]"
         >
-          <div className="px-2 pb-2 flex items-center justify-between gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+          <div className="px-2 pb-2 flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--text-muted)]">
             <span>اعضای تیم</span>
-            <div className="flex items-center gap-1.5 shrink-0 text-[10px] font-medium text-slate-400 dark:text-slate-500">
-              <span className="w-8 text-center" title="تعداد مواردی که باید اقدام کند">
+            <div className="flex items-center gap-2 shrink-0 text-[10.5px] text-[var(--text-faint)]">
+              <span className="w-7 text-center" title="تعداد مواردی که باید اقدام کند">
                 اقدام
               </span>
-              <span className="w-8 text-center" title="تعداد مواردی که خودش منتظر دیگران است">
+              <span className="w-7 text-center" title="تعداد مواردی که خودش منتظر دیگران است">
                 منتظر
               </span>
             </div>
           </div>
 
           {sortedRoster.length === 0 ? (
-            <p className="px-2 text-xs text-slate-400 dark:text-slate-500">
+            <p className="px-2 text-xs text-[var(--text-muted)]">
               موردی منتظر شخص خاصی نیست.
             </p>
           ) : (
-            <div className="space-y-0.5 max-h-[340px] overflow-y-auto">
+            <div className="space-y-0.5 max-h-[360px] overflow-y-auto">
               {sortedRoster.map((entry) => {
                 const active = selectedPersonId === entry.person.id;
                 const isMe = currentMeId === entry.person.id;
@@ -230,44 +454,44 @@ export function DashboardSidebarContent({
                     key={entry.person.id}
                     type="button"
                     onClick={() => onSelectPerson(active ? null : entry.person.id)}
-                    className={`w-full px-2 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                    className={`w-full px-2 py-1.5 rounded-[8px] text-[12.5px] flex items-center justify-between gap-2 transition-colors duration-150 cursor-pointer ${
                       active
-                        ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold ring-1 ring-inset ring-blue-500/20'
+                        ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)] font-semibold'
                         : isMe
-                          ? 'bg-blue-50/40 dark:bg-blue-950/20 text-slate-900 dark:text-slate-100 hover:bg-blue-50/80 dark:hover:bg-blue-950/40'
-                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                          ? 'bg-[var(--surface-elevated)]/70 text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/80'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]/70 hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <PersonAvatar person={entry.person} size="xs" />
                       <span className="truncate">{entry.person.displayName}</span>
                       {isMe && (
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 shrink-0">
-                          شما
+                        <span className="text-[10.5px] font-medium text-[var(--accent-primary)] shrink-0">
+                          (شما)
                         </span>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums">
+                    <div className="flex items-center gap-2 shrink-0 font-mono text-[11.5px] tabular-nums">
                       <span
                         title={`${entry.actionCount} مورد منتظر اقدام ${entry.person.displayName}`}
-                        className={`w-8 py-0.5 rounded text-center ${
+                        className={`w-7 text-center ${
                           entry.actionCount > 0
-                            ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/25 font-semibold'
-                            : 'text-slate-300 dark:text-slate-600'
+                            ? 'sem-text-amber font-semibold'
+                            : 'text-[var(--text-faint)]'
                         }`}
                       >
-                        {entry.actionCount}
+                        {entry.actionCount > 0 ? entry.actionCount : '–'}
                       </span>
                       <span
                         title={`${entry.person.displayName} منتظر ${entry.waitingCount} مورد دیگر است`}
-                        className={`w-8 py-0.5 rounded text-center ${
+                        className={`w-7 text-center ${
                           entry.waitingCount > 0
-                            ? 'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-500/15 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700 font-medium'
-                            : 'text-slate-300 dark:text-slate-600'
+                            ? 'text-[var(--text-secondary)]'
+                            : 'text-[var(--text-faint)]'
                         }`}
                       >
-                        {entry.waitingCount}
+                        {entry.waitingCount > 0 ? entry.waitingCount : '–'}
                       </span>
                     </div>
                   </button>
@@ -278,16 +502,16 @@ export function DashboardSidebarContent({
         </section>
       </div>
 
-      {/* Mobile Drawer Footer Controls */}
+      {/* Mobile Sheet Footer Controls */}
       {showMobileControls && (
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs text-slate-600 dark:text-slate-300">
+        <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3 text-xs text-[var(--text-secondary)]">
           {onToggleAutoSync && (
             <div className="flex items-center justify-between gap-2 px-1">
               <div>
-                <div className="font-medium text-slate-800 dark:text-slate-200">
+                <div className="font-medium text-[var(--text-primary)]">
                   بروزرسانی خودکار (۳۰ ثانیه)
                 </div>
-                <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
+                <div className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5">
                   {autoSyncEnabled
                     ? secondsUntilSync > 0
                       ? `همگام‌سازی بعدی: ${secondsUntilSync} ثانیه`
@@ -299,24 +523,24 @@ export function DashboardSidebarContent({
                 type="button"
                 onClick={onToggleAutoSync}
                 aria-label={autoSyncEnabled ? 'توقف بروزرسانی خودکار' : 'شروع بروزرسانی خودکار'}
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="p-2 rounded-[8px] mp-control cursor-pointer"
               >
                 {autoSyncEnabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
               </button>
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800/80">
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]">
             {onToggleSound && (
               <button
                 type="button"
                 onClick={onToggleSound}
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[8px] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
               >
                 {soundEnabled ? (
-                  <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <Volume2 className="w-4 h-4 sem-text-emerald" />
                 ) : (
-                  <VolumeX className="w-4 h-4 text-slate-400" />
+                  <VolumeX className="w-4 h-4 text-[var(--text-muted)]" />
                 )}
                 <span>{soundEnabled ? 'صدا روشن' : 'بی‌صدا'}</span>
               </button>
@@ -326,7 +550,7 @@ export function DashboardSidebarContent({
               <button
                 type="button"
                 onClick={onToggleDarkMode}
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[8px] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
               >
                 {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
                 <span>{darkMode ? 'تم روشن' : 'تم تیره'}</span>
@@ -338,7 +562,7 @@ export function DashboardSidebarContent({
                 type="button"
                 onClick={onLogout}
                 aria-label="خروج از حساب"
-                className="p-2 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                className="p-2 rounded-[8px] text-[var(--text-muted)] hover:sem-text-coral hover:bg-[var(--sem-coral-bg)] cursor-pointer transition-colors"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -388,7 +612,7 @@ export function MobileFilterDrawer({
   return (
     <AnimatePresence>
       {open && (
-        <div className="fixed inset-0 z-50 flex justify-start lg:hidden">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-stretch sm:justify-start lg:hidden">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -396,32 +620,37 @@ export function MobileFilterDrawer({
             transition={{ duration: 0.16 }}
             onClick={onClose}
             aria-hidden="true"
-            className="fixed inset-0 bg-slate-950/45 dark:bg-slate-950/70 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-black/50 backdrop-blur-[1px]"
           />
 
           <motion.aside
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
-            initial={{ x: '100%' }}
-            animate={{ x: 0 }}
-            exit={{ x: '100%' }}
+            initial={{ y: '100%', opacity: 0.96 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: '100%', opacity: 0.96 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="relative z-10 w-[min(320px,88vw)] h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+            className="relative z-10 w-full sm:w-[min(350px,88vw)] max-h-[86vh] sm:max-h-none sm:h-full rounded-t-[16px] sm:rounded-none bg-[var(--surface-popover)] border-t sm:border-t-0 sm:border-e border-[var(--border-default)] shadow-2xl flex flex-col overflow-hidden"
           >
-            <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            {/* Mobile Sheet Handle */}
+            <div className="sm:hidden pt-2.5 pb-1 flex justify-center">
+              <span className="w-9 h-1 rounded-full bg-[var(--border-strong)]" aria-hidden="true" />
+            </div>
+
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
               <h2
                 id={titleId}
-                className="text-sm font-bold text-slate-900 dark:text-slate-100"
+                className="text-[14px] font-semibold text-[var(--text-primary)]"
               >
-                فیلترها و تنظیمات
+                فیلترها، ریپوها و تنظیمات
               </h2>
               <button
                 ref={closeBtnRef}
                 type="button"
                 onClick={onClose}
                 aria-label="بستن منوی فیلترها"
-                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                className="p-1.5 rounded-[8px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

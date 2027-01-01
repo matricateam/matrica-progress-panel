@@ -7,6 +7,7 @@ import { PersonAvatar } from './PersonAvatar';
 
 interface WaitingForViewProps {
   items: TrackedItem[];
+  shortRepoNames: Map<string, string>;
   density: DensityMode;
   currentMeId: string | null;
   collapsedGroups: Set<string>;
@@ -35,7 +36,7 @@ function getRoleNoteForPerson(
   const isReviewerWhoActed = item.requestedBy.some((p) => p.id === person.id);
   if (isReviewerWhoActed) {
     if (item.pendingKind === 'ready_to_merge') {
-      return isCurrentMe ? 'شما Approve کردید' : `تایید (Approve) توسط ${name}`;
+      return isCurrentMe ? 'شما Approve کردید' : `Approve توسط ${name}`;
     }
     if (item.pendingKind === 'changes_requested') {
       return isCurrentMe ? 'شما درخواست اصلاح دادید' : `درخواست اصلاح توسط ${name}`;
@@ -67,6 +68,7 @@ function WaitingItemRow({
   item,
   person,
   isCurrentMe,
+  shortRepoNames,
   density,
   onSelectItem,
   onSelectItemById,
@@ -74,6 +76,7 @@ function WaitingItemRow({
   item: TrackedItem;
   person: PersonInfo;
   isCurrentMe: boolean;
+  shortRepoNames: Map<string, string>;
   density: DensityMode;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
@@ -87,7 +90,13 @@ function WaitingItemRow({
       ? [
           {
             key: `${(openPr.repoName || item.repoName).toLowerCase()}#${openPr.number}`,
-            label: formatRepoRef(openPr.repoName, item.repoName, openPr.number, 'pull_request'),
+            label: formatRepoRef(
+              openPr.repoName,
+              item.repoName,
+              openPr.number,
+              'pull_request',
+              shortRepoNames,
+            ),
             url: openPr.url,
             title: openPr.title,
           },
@@ -103,7 +112,7 @@ function WaitingItemRow({
     item.waitingOn.length > 0 ? (
       <div className="hidden sm:flex items-center gap-1.5" title="شخصی که باید اقدام کند">
         <PersonAvatar person={item.waitingOn[0]} size="xs" />
-        <span className="text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+        <span className="text-[12px] font-medium text-[var(--text-secondary)] whitespace-nowrap">
           {item.waitingOn[0].displayName}
           {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
         </span>
@@ -115,10 +124,10 @@ function WaitingItemRow({
       >
         <PersonAvatar person={firstExternalPerson} size="xs" />
         <div className="leading-tight">
-          <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+          <div className="text-[12px] font-medium sem-text-violet whitespace-nowrap">
             {firstExternalPerson.displayName}
           </div>
-          <div className="text-[10px] text-slate-400 whitespace-nowrap">در پیش‌نیاز</div>
+          <div className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">در پیش‌نیاز</div>
         </div>
       </div>
     ) : null;
@@ -127,24 +136,20 @@ function WaitingItemRow({
     <IssueCardRow
       item={item}
       prLinks={prLinks}
+      shortRepoNames={shortRepoNames}
       density={density}
       endAccessory={endAccessory}
       onSelectItem={onSelectItem}
       onSelectItemById={onSelectItemById}
       metadataRow={
         <>
-          <span
-            dir="ltr"
-            className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100/90 dark:bg-slate-800/90 text-slate-700 dark:text-slate-300 font-medium"
-          >
-            {item.repoName}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="text-slate-600 dark:text-slate-300 font-medium">{roleNote}</span>
+          <span className="text-[var(--text-secondary)] font-medium">{roleNote}</span>
           {!isCompact && (
             <>
-              <span aria-hidden="true">·</span>
-              <span className="text-slate-700 dark:text-slate-200 truncate max-w-md">
+              <span aria-hidden="true" className="text-[var(--text-faint)]">
+                ·
+              </span>
+              <span className="text-[var(--text-muted)] truncate max-w-md">
                 {item.requesterContext ||
                   (item.waitingOn.length > 0
                     ? `منتظر اقدام ${item.waitingOn.map((p) => p.displayName).join('، ')}`
@@ -160,6 +165,7 @@ function WaitingItemRow({
 
 export function WaitingForView({
   items,
+  shortRepoNames,
   density,
   currentMeId,
   collapsedGroups,
@@ -216,12 +222,12 @@ export function WaitingForView({
 
   if (groups.length === 0) {
     return (
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl py-16 px-6 text-center space-y-3">
-        <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
-        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+      <div className="mp-panel rounded-[12px] py-14 px-6 text-center space-y-2.5">
+        <CheckCircle2 className="w-7 h-7 sem-text-emerald mx-auto" />
+        <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
           هیچ فردی منتظر اقدام شخص دیگری نیست
         </h2>
-        <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+        <p className="text-[13px] text-[var(--text-muted)] max-w-md mx-auto">
           در حال حاضر مطابق فیلتر فعلی، موردی وجود ندارد که صاحب ایشو/PR یا ریویوئر منتظر گام بعدی فرد دیگری باشد.
         </p>
       </div>
@@ -229,19 +235,7 @@ export function WaitingForView({
   }
 
   return (
-    <div className="space-y-5">
-      <div className="px-1 text-xs text-slate-500 dark:text-slate-400">
-        این نما مشخص می‌کند{' '}
-        <strong className="font-semibold text-slate-800 dark:text-slate-200">
-          هر صاحب ایشو/PR منتظر چه کسی است
-        </strong>{' '}
-        و{' '}
-        <strong className="font-semibold text-slate-800 dark:text-slate-200">
-          هر ریویوئر پس از کامنت یا Approve منتظر اقدام بعدی کدام ایجادکننده PR است
-        </strong>
-        .
-      </div>
-
+    <div className="space-y-4">
       {groups.map((group) => {
         const total = group.ownWorkWaiting.length + group.reviewedWaitingOnAuthor.length;
         const hasBoth =
@@ -254,28 +248,30 @@ export function WaitingForView({
         return (
           <section
             key={group.person.id}
-            className={`bg-white dark:bg-slate-900 border rounded-xl overflow-hidden transition-colors ${
-              isMe
-                ? 'border-blue-300 dark:border-blue-800/80 ring-1 ring-blue-500/10'
-                : 'border-slate-200 dark:border-slate-800'
+            className={`mp-panel rounded-[12px] overflow-hidden transition-colors duration-150 ${
+              isMe ? '!border-[var(--accent-primary-border)]' : ''
             }`}
           >
             <div
-              className={`px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap ${
-                !isCollapsed ? 'border-b border-slate-200 dark:border-slate-800' : ''
+              className={`px-4 sm:px-5 py-3 flex items-center justify-between gap-3 flex-wrap ${
+                !isCollapsed ? 'border-b border-[var(--border-subtle)]' : ''
               } ${
                 isMe
-                  ? 'bg-blue-50/40 dark:bg-blue-950/25'
-                  : 'bg-slate-50/70 dark:bg-slate-900/60'
+                  ? 'bg-[var(--accent-primary-soft)]'
+                  : 'bg-[var(--surface-elevated)]/70'
               }`}
             >
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => onToggleGroup(groupId)}
                   aria-expanded={!isCollapsed}
-                  aria-label={isCollapsed ? `باز کردن بخش ${group.person.displayName}` : `بستن بخش ${group.person.displayName}`}
-                  className="p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                  aria-label={
+                    isCollapsed
+                      ? `باز کردن بخش ${group.person.displayName}`
+                      : `بستن بخش ${group.person.displayName}`
+                  }
+                  className="p-1 -ms-1 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors duration-150 cursor-pointer shrink-0"
                 >
                   <ChevronDown
                     className={`w-4 h-4 transition-transform duration-150 ${
@@ -285,31 +281,38 @@ export function WaitingForView({
                 </button>
                 <PersonAvatar person={group.person} size="md" />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  <div className="flex items-baseline gap-2 flex-wrap">
+                    <h2 className="text-[16px] font-[650] text-[var(--text-primary)] truncate leading-snug">
                       {group.person.displayName}
                     </h2>
                     {isMe && (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
+                      <span className="text-[11px] font-medium text-[var(--accent-primary)]">
                         شما
                       </span>
                     )}
-                    <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                      منتظر انجام {total} مورد است
+                    <span className="text-[12.5px] font-medium text-[var(--text-secondary)] tabular-nums">
+                      منتظر {total} مورد
                     </span>
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums flex-wrap">
-                    {group.ownWorkWaiting.length > 0 && (
-                      <span className="text-amber-700 dark:text-amber-400 font-medium">
-                        {group.ownWorkWaiting.length} ایشو / PR بازشده منتظر دیگران
-                      </span>
-                    )}
-                    {hasBoth && <span aria-hidden="true">·</span>}
-                    {group.reviewedWaitingOnAuthor.length > 0 && (
-                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                        {group.reviewedWaitingOnAuthor.length} مورد پس از کامنت، منشن یا Approve منتظر اقدام بعدی
-                      </span>
-                    )}
+                    <span aria-hidden="true" className="hidden sm:inline text-[var(--text-faint)]">
+                      ·
+                    </span>
+                    <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-muted)] tabular-nums flex-wrap">
+                      {group.ownWorkWaiting.length > 0 && (
+                        <span className="sem-text-amber font-medium">
+                          {group.ownWorkWaiting.length} کار بازشده
+                        </span>
+                      )}
+                      {hasBoth && (
+                        <span aria-hidden="true" className="text-[var(--text-faint)]">
+                          ·
+                        </span>
+                      )}
+                      {group.reviewedWaitingOnAuthor.length > 0 && (
+                        <span className="sem-text-emerald font-medium">
+                          {group.reviewedWaitingOnAuthor.length} پیگیری پس از ریویو/منشن
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -318,13 +321,13 @@ export function WaitingForView({
                 type="button"
                 onClick={() => onToggleFocusPerson(group.person.id)}
                 aria-pressed={isFocused}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 py-1 rounded-[7px] text-[12px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                   isFocused
-                    ? 'bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400'
-                    : 'text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400'
+                    ? 'bg-[var(--accent-primary)] text-white dark:text-[#0B1017] hover:bg-[var(--accent-primary-hover)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] border border-transparent hover:border-[var(--border-subtle)]'
                 }`}
               >
-                {isFocused ? 'فیلتر فعال · نمایش همه' : 'فقط موارد این فرد'}
+                {isFocused ? 'نمایش همه' : 'فقط این فرد'}
               </button>
             </div>
 
@@ -333,17 +336,18 @@ export function WaitingForView({
                 {group.ownWorkWaiting.length > 0 && (
                   <div>
                     {hasBoth && (
-                      <div className="px-4 sm:px-5 py-2 text-xs font-semibold text-amber-800 dark:text-amber-400 bg-amber-50/40 dark:bg-amber-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
+                      <div className="px-4 sm:px-5 py-1.5 text-[11.5px] font-medium sem-text-amber bg-[var(--sem-amber-bg)]/55 border-b border-[var(--border-subtle)]">
                         ایشوها و PRهای بازشده منتظر اقدام دیگران ({group.ownWorkWaiting.length})
                       </div>
                     )}
-                    <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                    <ul className="divide-y divide-[var(--border-subtle)]">
                       {group.ownWorkWaiting.map((item) => (
                         <WaitingItemRow
                           key={`${group.person.id}-own-${item.id}`}
                           item={item}
                           person={group.person}
                           isCurrentMe={isMe}
+                          shortRepoNames={shortRepoNames}
                           density={density}
                           onSelectItem={onSelectItem}
                           onSelectItemById={onSelectItemById}
@@ -357,22 +361,23 @@ export function WaitingForView({
                   <div
                     className={
                       group.ownWorkWaiting.length > 0
-                        ? 'border-t border-slate-200 dark:border-slate-800'
+                        ? 'border-t border-[var(--border-subtle)]'
                         : ''
                     }
                   >
                     {hasBoth && (
-                      <div className="px-4 sm:px-5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
+                      <div className="px-4 sm:px-5 py-1.5 text-[11.5px] font-medium sem-text-emerald bg-[var(--sem-emerald-bg)]/55 border-b border-[var(--border-subtle)]">
                         پس از کامنت، منشن یا Approve منتظر اقدام بعدی ({group.reviewedWaitingOnAuthor.length})
                       </div>
                     )}
-                    <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                    <ul className="divide-y divide-[var(--border-subtle)]">
                       {group.reviewedWaitingOnAuthor.map((item) => (
                         <WaitingItemRow
                           key={`${group.person.id}-rev-${item.id}`}
                           item={item}
                           person={group.person}
                           isCurrentMe={isMe}
+                          shortRepoNames={shortRepoNames}
                           density={density}
                           onSelectItem={onSelectItem}
                           onSelectItemById={onSelectItemById}

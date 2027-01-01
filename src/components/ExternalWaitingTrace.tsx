@@ -16,6 +16,7 @@ interface ExternalWaitingTraceProps {
   entries: ExternalWaitingEntry[];
   currentRepoName: string;
   highlightPersonId?: string | null;
+  shortRepoNames?: Map<string, string>;
   onSelectItemById?: (itemId: string) => void;
 }
 
@@ -79,6 +80,7 @@ export function ExternalWaitingTrace({
   entries,
   currentRepoName,
   highlightPersonId,
+  shortRepoNames,
   onSelectItemById,
 }: ExternalWaitingTraceProps) {
   if (entries.length === 0) return null;
@@ -139,18 +141,19 @@ export function ExternalWaitingTrace({
   const remaining = grouped.length - visible.length;
 
   return (
-    <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 space-y-1">
-      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+    <div className="space-y-1">
+      <div className="text-[11px] font-medium text-[var(--text-muted)]">
         وابسته به اقدام در:
       </div>
 
-      <div className="space-y-1">
+      <div className="space-y-0.5">
         {visible.map((target) => {
           const targetRef = formatRepoRef(
             target.targetRepoName,
             currentRepoName,
             target.targetNumber,
             target.targetKind,
+            shortRepoNames,
           );
           const prRef =
             target.prNumber && target.targetKind !== 'pull_request'
@@ -159,6 +162,7 @@ export function ExternalWaitingTrace({
                   currentRepoName,
                   target.prNumber,
                   'pull_request',
+                  shortRepoNames,
                 )
               : null;
           const kindMeta = PENDING_KIND_META[target.pendingKind];
@@ -166,18 +170,19 @@ export function ExternalWaitingTrace({
           const targetContent = (
             <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
               {targetRef && (
-                <span
+                <bdi
                   dir="ltr"
+                  title={target.targetRepoName}
                   className={`font-mono text-[11px] font-semibold shrink-0 tabular-nums ${
                     target.matchesHighlight
-                      ? 'text-indigo-700 dark:text-indigo-300'
-                      : 'text-slate-500 dark:text-slate-400'
+                      ? 'sem-text-violet'
+                      : 'text-[var(--text-muted)]'
                   }`}
                 >
                   {targetRef}
-                </span>
+                </bdi>
               )}
-              <span className="truncate text-slate-800 dark:text-slate-200 font-medium">
+              <span className="truncate text-[var(--text-primary)] font-medium">
                 {target.targetTitle}
               </span>
             </span>
@@ -186,18 +191,18 @@ export function ExternalWaitingTrace({
           return (
             <div
               key={target.key}
-              className={`flex items-center justify-between gap-3 py-1 px-2 -mx-2 rounded-md text-xs flex-wrap sm:flex-nowrap ${
+              className={`flex items-center justify-between gap-3 py-1 px-2 -mx-2 rounded-[6px] text-xs flex-wrap sm:flex-nowrap transition-colors duration-150 ${
                 target.matchesHighlight
-                  ? 'bg-indigo-50/80 dark:bg-indigo-950/40'
-                  : 'hover:bg-slate-100/70 dark:hover:bg-slate-800/40'
+                  ? 'bg-[var(--sem-violet-bg)]'
+                  : 'hover:bg-[var(--surface-hover)]/70'
               }`}
             >
               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                 <CornerDownLeft
                   className={`w-3.5 h-3.5 shrink-0 ${
                     target.matchesHighlight
-                      ? 'text-indigo-600 dark:text-indigo-400'
-                      : 'text-slate-400 dark:text-slate-500'
+                      ? 'sem-text-violet'
+                      : 'text-[var(--text-faint)]'
                   }`}
                 />
                 {target.targetItemId && onSelectItemById ? (
@@ -207,7 +212,7 @@ export function ExternalWaitingTrace({
                       e.stopPropagation();
                       onSelectItemById(target.targetItemId!);
                     }}
-                    className="inline-flex items-center min-w-0 max-w-full hover:text-blue-600 dark:hover:text-blue-400 transition-colors text-right cursor-pointer"
+                    className="inline-flex items-center min-w-0 max-w-full hover:text-[var(--accent-primary)] transition-colors text-start cursor-pointer"
                   >
                     {targetContent}
                   </button>
@@ -217,7 +222,7 @@ export function ExternalWaitingTrace({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => e.stopPropagation()}
-                    className="inline-flex items-center min-w-0 max-w-full hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+                    className="inline-flex items-center min-w-0 max-w-full hover:text-[var(--accent-primary)] transition-colors"
                   >
                     {targetContent}
                   </a>
@@ -226,7 +231,7 @@ export function ExternalWaitingTrace({
                 )}
 
                 {prRef && (
-                  <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                  <span className="hidden sm:inline-flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)] shrink-0">
                     <span aria-hidden="true">·</span>
                     <GitPullRequest className="w-3 h-3 shrink-0" />
                     {isSafeExternalUrl(target.prUrl) ? (
@@ -235,13 +240,12 @@ export function ExternalWaitingTrace({
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={(e) => e.stopPropagation()}
-                        dir="ltr"
-                        className="hover:text-blue-600 dark:hover:text-blue-400"
+                        className="hover:text-[var(--accent-primary)]"
                       >
-                        {prRef}
+                        <bdi dir="ltr">{prRef}</bdi>
                       </a>
                     ) : (
-                      <span dir="ltr">{prRef}</span>
+                      <bdi dir="ltr">{prRef}</bdi>
                     )}
                   </span>
                 )}
@@ -254,8 +258,8 @@ export function ExternalWaitingTrace({
                     <span
                       className={
                         target.matchesHighlight
-                          ? 'font-semibold text-indigo-700 dark:text-indigo-300'
-                          : 'font-medium text-slate-700 dark:text-slate-200'
+                          ? 'font-semibold sem-text-violet'
+                          : 'font-medium text-[var(--text-secondary)]'
                       }
                     >
                       {target.people.slice(0, 2).map((p) => p.displayName).join('، ')}
@@ -263,9 +267,9 @@ export function ExternalWaitingTrace({
                     </span>
                   </span>
                 ) : (
-                  <span className="text-slate-500 dark:text-slate-400">بدون مسئول</span>
+                  <span className="text-[var(--text-muted)]">بدون مسئول</span>
                 )}
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                <span aria-hidden="true" className="text-[var(--text-faint)]">
                   ·
                 </span>
                 <span className={`font-medium ${kindMeta.textClass}`}>
@@ -277,7 +281,7 @@ export function ExternalWaitingTrace({
         })}
 
         {remaining > 0 && (
-          <div className="pr-5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+          <div className="ps-5 text-[11px] text-[var(--text-muted)] tabular-nums">
             +{remaining} مورد وابسته دیگر
           </div>
         )}
