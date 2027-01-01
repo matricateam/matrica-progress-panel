@@ -1,25 +1,19 @@
-import { ArrowUpLeft, CheckCircle2, Clock, GitPullRequest } from 'lucide-react';
+import { CheckCircle2, ChevronDown } from 'lucide-react';
 import type { PersonInfo, TrackedItem } from '../types';
-import {
-  PENDING_KIND_META,
-  formatRelativePersianTime,
-  formatRepoRef,
-  formatShortDuration,
-  getWaitingAgeHours,
-  isSafeExternalUrl,
-} from '../utils/formatters';
+import { formatRepoRef } from '../utils/formatters';
+import type { DensityMode } from '../utils/itemMeta';
+import { IssueCardRow, type PrChipLink } from './IssueCardRow';
 import { PersonAvatar } from './PersonAvatar';
-import { TaskPrerequisitesInline } from './TaskPrerequisitesInline';
-import {
-  ExternalWaitingTrace,
-  filterPrerequisitesNotInExternal,
-} from './ExternalWaitingTrace';
 
 interface WaitingForViewProps {
   items: TrackedItem[];
+  density: DensityMode;
+  currentMeId: string | null;
+  collapsedGroups: Set<string>;
+  onToggleGroup: (groupKey: string) => void;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
-  onFocusPerson: (personId: string) => void;
+  onToggleFocusPerson: (personId: string) => void;
   selectedPersonId: string | null;
 }
 
@@ -29,189 +23,150 @@ interface WaitingGroup {
   reviewedWaitingOnAuthor: TrackedItem[];
 }
 
-function getRoleNoteForPerson(item: TrackedItem, personId: string): string {
+function getRoleNoteForPerson(
+  item: TrackedItem,
+  person: PersonInfo,
+  isCurrentMe: boolean,
+): string {
+  const name = person.displayName;
   const isMentioner = Boolean(
-    item.activeMentions?.some((m) => m.mentionedBy?.id === personId),
+    item.activeMentions?.some((m) => m.mentionedBy?.id === person.id),
   );
-  const isReviewerWhoActed = item.requestedBy.some((p) => p.id === personId);
+  const isReviewerWhoActed = item.requestedBy.some((p) => p.id === person.id);
   if (isReviewerWhoActed) {
-    if (item.pendingKind === 'ready_to_merge') return 'شما Approve کردید';
-    if (item.pendingKind === 'changes_requested') return 'شما درخواست اصلاح دادید';
-    if (item.pendingKind === 'commented_awaiting_author') return 'شما کامنت گذاشتید';
-    if (item.pendingKind === 'mentioned_awaiting_response') return 'شما منشن کردید';
+    if (item.pendingKind === 'ready_to_merge') {
+      return isCurrentMe ? 'شما Approve کردید' : `تایید (Approve) توسط ${name}`;
+    }
+    if (item.pendingKind === 'changes_requested') {
+      return isCurrentMe ? 'شما درخواست اصلاح دادید' : `درخواست اصلاح توسط ${name}`;
+    }
+    if (item.pendingKind === 'commented_awaiting_author') {
+      return isCurrentMe ? 'شما کامنت گذاشتید' : `کامنت توسط ${name}`;
+    }
+    if (item.pendingKind === 'mentioned_awaiting_response') {
+      return isCurrentMe ? 'شما منشن کردید' : `منشن توسط ${name}`;
+    }
   }
-  if (isMentioner) return 'شما منشن کردید';
+  if (isMentioner) {
+    return isCurrentMe ? 'شما منشن کردید' : `منشن توسط ${name}`;
+  }
   const openPr = item.linkedPrs.find((p) => p.state === 'OPEN');
-  if (openPr?.author?.id === personId) return `PR #${openPr.number} شما`;
-  if (item.assignees.some((a) => a.id === personId)) return 'ایشوی شما';
-  if (item.author?.id === personId) return 'صاحب ایشو';
+  if (openPr?.author?.id === person.id) {
+    return isCurrentMe ? `PR #${openPr.number} شما` : `PR #${openPr.number} از ${name}`;
+  }
+  if (item.assignees.some((a) => a.id === person.id)) {
+    return isCurrentMe ? 'ایشوی شما' : `ایشوی ${name}`;
+  }
+  if (item.author?.id === person.id) {
+    return isCurrentMe ? 'ایجادشده توسط شما' : `ایجادشده توسط ${name}`;
+  }
   return 'منتظر نتیجه';
 }
 
 function WaitingItemRow({
   item,
-  personId,
+  person,
+  isCurrentMe,
+  density,
   onSelectItem,
   onSelectItemById,
 }: {
   item: TrackedItem;
-  personId: string;
+  person: PersonInfo;
+  isCurrentMe: boolean;
+  density: DensityMode;
   onSelectItem: (item: TrackedItem) => void;
   onSelectItemById?: (itemId: string) => void;
 }) {
-  const meta = PENDING_KIND_META[item.pendingKind];
   const openPr = item.linkedPrs.find((p) => p.state === 'OPEN') || item.linkedPrs[0];
-  const isStale =
-    item.pendingCategory !== 'backlog' && getWaitingAgeHours(item.waitingSince) >= 48;
-  const roleNote = getRoleNoteForPerson(item, personId);
+  const roleNote = getRoleNoteForPerson(item, person, isCurrentMe);
+  const isCompact = density === 'compact';
 
-  return (
-    <li>
+  const prLinks: PrChipLink[] =
+    openPr && item.kind !== 'pull_request'
+      ? [
+          {
+            key: `${(openPr.repoName || item.repoName).toLowerCase()}#${openPr.number}`,
+            label: formatRepoRef(openPr.repoName, item.repoName, openPr.number, 'pull_request'),
+            url: openPr.url,
+            title: openPr.title,
+          },
+        ]
+      : [];
+
+  const firstExternalPerson =
+    item.waitingOn.length === 0
+      ? (item.externalWaitingOn ?? []).find((e) => e.person)?.person
+      : null;
+
+  const endAccessory =
+    item.waitingOn.length > 0 ? (
+      <div className="hidden sm:flex items-center gap-1.5" title="شخصی که باید اقدام کند">
+        <PersonAvatar person={item.waitingOn[0]} size="xs" />
+        <span className="text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+          {item.waitingOn[0].displayName}
+          {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
+        </span>
+      </div>
+    ) : firstExternalPerson ? (
       <div
-        role="button"
-        tabIndex={0}
-        onClick={() => onSelectItem(item)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onSelectItem(item);
-          }
-        }}
-        className="group px-5 py-3.5 flex items-start sm:items-center justify-between gap-4 hover:bg-slate-50/90 dark:hover:bg-slate-800/40 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500"
+        className="hidden sm:flex items-center gap-1.5"
+        title="شخصی که باید در پیش‌نیازهای مرتبط اقدام کند"
       >
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <span className={`text-xs font-semibold whitespace-nowrap ${meta.textClass}`}>
-              {meta.shortLabel}
-            </span>
-            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-              /
-            </span>
-            <span className="text-sm font-medium text-slate-900 dark:text-slate-100 group-hover:text-blue-700 dark:group-hover:text-blue-400 transition-colors break-words">
-              {item.title}
-            </span>
-            {item.number !== null && (
-              <span
-                dir="ltr"
-                className="font-mono text-xs text-slate-400 tabular-nums shrink-0"
-              >
-                {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
-              </span>
-            )}
+        <PersonAvatar person={firstExternalPerson} size="xs" />
+        <div className="leading-tight">
+          <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+            {firstExternalPerson.displayName}
           </div>
-
-          <div className="flex items-center gap-2 flex-wrap text-xs text-slate-500 dark:text-slate-400">
-            <span
-              dir="ltr"
-              className="font-mono text-slate-700 dark:text-slate-300 font-medium"
-            >
-              {item.repoName}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="text-slate-600 dark:text-slate-300 font-medium">{roleNote}</span>
-            <span aria-hidden="true">·</span>
-            <span className="text-slate-700 dark:text-slate-200">
-              {item.requesterContext ||
-                (item.waitingOn.length > 0
-                  ? `منتظر اقدام ${item.waitingOn.map((p) => p.displayName).join('، ')}`
-                  : 'منتظر تعیین مسئول / Reviewer')}
-            </span>
-            {openPr && item.kind !== 'pull_request' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                  <GitPullRequest className="w-3 h-3" />
-                  <span dir="ltr">
-                    {formatRepoRef(openPr.repoName, item.repoName, openPr.number, 'pull_request')}
-                  </span>
-                </span>
-              </>
-            )}
-          </div>
-
-          <ExternalWaitingTrace
-            entries={item.externalWaitingOn ?? []}
-            currentRepoName={item.repoName}
-            onSelectItemById={onSelectItemById}
-          />
-
-          <TaskPrerequisitesInline
-            prerequisites={filterPrerequisitesNotInExternal(
-              item.prerequisites,
-              item.externalWaitingOn ?? [],
-              item.repoName,
-            )}
-            currentRepoName={item.repoName}
-            hideWhenEmpty={(item.externalWaitingOn ?? []).length > 0}
-            onInspectLinkedItem={onSelectItemById}
-          />
-        </div>
-
-        <div className="flex items-center gap-4 shrink-0">
-          {item.waitingOn.length > 0 ? (
-            <div className="hidden sm:flex items-center gap-1.5" title="شخصی که باید اقدام کند">
-              <PersonAvatar person={item.waitingOn[0]} size="xs" />
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                {item.waitingOn[0].displayName}
-                {item.waitingOn.length > 1 ? ` +${item.waitingOn.length - 1}` : ''}
-              </span>
-            </div>
-          ) : (() => {
-            const firstExternalPerson = (item.externalWaitingOn ?? []).find((e) => e.person)?.person;
-            if (!firstExternalPerson) return null;
-            return (
-              <div
-                className="hidden sm:flex items-center gap-1.5"
-                title="شخصی که باید در پیش‌نیازهای مرتبط اقدام کند"
-              >
-                <PersonAvatar person={firstExternalPerson} size="xs" />
-                <div className="leading-tight">
-                  <div className="text-xs font-medium text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
-                    {firstExternalPerson.displayName}
-                  </div>
-                  <div className="text-[10px] text-slate-400 whitespace-nowrap">
-                    در پیش‌نیاز
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
-
-          <div
-            className={`inline-flex items-center gap-1 font-mono text-xs tabular-nums whitespace-nowrap ${
-              isStale
-                ? 'text-rose-600 dark:text-rose-400 font-medium'
-                : 'text-slate-500 dark:text-slate-400'
-            }`}
-            title={formatRelativePersianTime(item.waitingSince)}
-          >
-            <Clock className="w-3 h-3" />
-            <span>{formatShortDuration(item.waitingSince)}</span>
-          </div>
-
-          {isSafeExternalUrl(item.url) && (
-            <a
-              href={item.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              aria-label={`باز کردن ${item.title} در گیتهاب`}
-              className="p-1.5 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
-            >
-              <ArrowUpLeft className="w-4 h-4" />
-            </a>
-          )}
+          <div className="text-[10px] text-slate-400 whitespace-nowrap">در پیش‌نیاز</div>
         </div>
       </div>
-    </li>
+    ) : null;
+
+  return (
+    <IssueCardRow
+      item={item}
+      prLinks={prLinks}
+      density={density}
+      endAccessory={endAccessory}
+      onSelectItem={onSelectItem}
+      onSelectItemById={onSelectItemById}
+      metadataRow={
+        <>
+          <span
+            dir="ltr"
+            className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100/90 dark:bg-slate-800/90 text-slate-700 dark:text-slate-300 font-medium"
+          >
+            {item.repoName}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="text-slate-600 dark:text-slate-300 font-medium">{roleNote}</span>
+          {!isCompact && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-slate-700 dark:text-slate-200 truncate max-w-md">
+                {item.requesterContext ||
+                  (item.waitingOn.length > 0
+                    ? `منتظر اقدام ${item.waitingOn.map((p) => p.displayName).join('، ')}`
+                    : 'منتظر تعیین مسئول / Reviewer')}
+              </span>
+            </>
+          )}
+        </>
+      }
+    />
   );
 }
 
 export function WaitingForView({
   items,
+  density,
+  currentMeId,
+  collapsedGroups,
+  onToggleGroup,
   onSelectItem,
   onSelectItemById,
-  onFocusPerson,
+  onToggleFocusPerson,
   selectedPersonId,
 }: WaitingForViewProps) {
   const groupMap = new Map<string, WaitingGroup>();
@@ -249,6 +204,10 @@ export function WaitingForView({
   }
 
   const groups = Array.from(groupMap.values()).sort((a, b) => {
+    if (currentMeId) {
+      if (a.person.id === currentMeId && b.person.id !== currentMeId) return -1;
+      if (b.person.id === currentMeId && a.person.id !== currentMeId) return 1;
+    }
     const totalA = a.ownWorkWaiting.length + a.reviewedWaitingOnAuthor.length;
     const totalB = b.ownWorkWaiting.length + b.reviewedWaitingOnAuthor.length;
     if (totalB !== totalA) return totalB - totalA;
@@ -270,29 +229,71 @@ export function WaitingForView({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="px-1 text-xs text-slate-500 dark:text-slate-400">
-        این نما مشخص می‌کند <strong className="font-semibold text-slate-800 dark:text-slate-200">هر صاحب ایشو/PR منتظر چه کسی است</strong> و <strong className="font-semibold text-slate-800 dark:text-slate-200">هر ریویور پس از کامنت یا Approve منتظر اقدام بعدی کدام ایجادکننده PR است</strong>.
+        این نما مشخص می‌کند{' '}
+        <strong className="font-semibold text-slate-800 dark:text-slate-200">
+          هر صاحب ایشو/PR منتظر چه کسی است
+        </strong>{' '}
+        و{' '}
+        <strong className="font-semibold text-slate-800 dark:text-slate-200">
+          هر ریویوئر پس از کامنت یا Approve منتظر اقدام بعدی کدام ایجادکننده PR است
+        </strong>
+        .
       </div>
 
       {groups.map((group) => {
         const total = group.ownWorkWaiting.length + group.reviewedWaitingOnAuthor.length;
         const hasBoth =
           group.ownWorkWaiting.length > 0 && group.reviewedWaitingOnAuthor.length > 0;
+        const groupId = `waiting:${group.person.id}`;
+        const isCollapsed = collapsedGroups.has(groupId);
+        const isMe = currentMeId === group.person.id;
+        const isFocused = selectedPersonId === group.person.id;
 
         return (
           <section
             key={group.person.id}
-            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+            className={`bg-white dark:bg-slate-900 border rounded-xl overflow-hidden transition-colors ${
+              isMe
+                ? 'border-blue-300 dark:border-blue-800/80 ring-1 ring-blue-500/10'
+                : 'border-slate-200 dark:border-slate-800'
+            }`}
           >
-            <div className="px-5 py-4 flex items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex-wrap">
+            <div
+              className={`px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap ${
+                !isCollapsed ? 'border-b border-slate-200 dark:border-slate-800' : ''
+              } ${
+                isMe
+                  ? 'bg-blue-50/40 dark:bg-blue-950/25'
+                  : 'bg-slate-50/70 dark:bg-slate-900/60'
+              }`}
+            >
               <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => onToggleGroup(groupId)}
+                  aria-expanded={!isCollapsed}
+                  aria-label={isCollapsed ? `باز کردن بخش ${group.person.displayName}` : `بستن بخش ${group.person.displayName}`}
+                  className="p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                >
+                  <ChevronDown
+                    className={`w-4 h-4 transition-transform duration-150 ${
+                      isCollapsed ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
                 <PersonAvatar person={group.person} size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
                       {group.person.displayName}
                     </h2>
+                    {isMe && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300">
+                        شما
+                      </span>
+                    )}
                     <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       منتظر انجام {total} مورد است
                     </span>
@@ -313,63 +314,74 @@ export function WaitingForView({
                 </div>
               </div>
 
-              {!selectedPersonId && (
-                <button
-                  type="button"
-                  onClick={() => onFocusPerson(group.person.id)}
-                  className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  فیلتر روی این فرد
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => onToggleFocusPerson(group.person.id)}
+                aria-pressed={isFocused}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isFocused
+                    ? 'bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-400'
+                    : 'text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400'
+                }`}
+              >
+                {isFocused ? 'فیلتر فعال · نمایش همه' : 'فقط موارد این فرد'}
+              </button>
             </div>
 
-            {group.ownWorkWaiting.length > 0 && (
-              <div>
-                {hasBoth && (
-                  <div className="px-5 py-2 text-xs font-semibold text-amber-800 dark:text-amber-400 bg-amber-50/40 dark:bg-amber-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
-                    ایشوها و PRهای بازشده منتظر اقدام دیگران ({group.ownWorkWaiting.length})
+            {!isCollapsed && (
+              <>
+                {group.ownWorkWaiting.length > 0 && (
+                  <div>
+                    {hasBoth && (
+                      <div className="px-4 sm:px-5 py-2 text-xs font-semibold text-amber-800 dark:text-amber-400 bg-amber-50/40 dark:bg-amber-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
+                        ایشوها و PRهای بازشده منتظر اقدام دیگران ({group.ownWorkWaiting.length})
+                      </div>
+                    )}
+                    <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                      {group.ownWorkWaiting.map((item) => (
+                        <WaitingItemRow
+                          key={`${group.person.id}-own-${item.id}`}
+                          item={item}
+                          person={group.person}
+                          isCurrentMe={isMe}
+                          density={density}
+                          onSelectItem={onSelectItem}
+                          onSelectItemById={onSelectItemById}
+                        />
+                      ))}
+                    </ul>
                   </div>
                 )}
-                <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
-                  {group.ownWorkWaiting.map((item) => (
-                    <WaitingItemRow
-                      key={`${group.person.id}-own-${item.id}`}
-                      item={item}
-                      personId={group.person.id}
-                      onSelectItem={onSelectItem}
-                      onSelectItemById={onSelectItemById}
-                    />
-                  ))}
-                </ul>
-              </div>
-            )}
 
-            {group.reviewedWaitingOnAuthor.length > 0 && (
-              <div
-                className={
-                  group.ownWorkWaiting.length > 0
-                    ? 'border-t border-slate-200 dark:border-slate-800'
-                    : ''
-                }
-              >
-                {hasBoth && (
-                  <div className="px-5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
-                    پس از کامنت، منشن یا Approve منتظر اقدام بعدی ({group.reviewedWaitingOnAuthor.length})
+                {group.reviewedWaitingOnAuthor.length > 0 && (
+                  <div
+                    className={
+                      group.ownWorkWaiting.length > 0
+                        ? 'border-t border-slate-200 dark:border-slate-800'
+                        : ''
+                    }
+                  >
+                    {hasBoth && (
+                      <div className="px-4 sm:px-5 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-400 bg-emerald-50/40 dark:bg-emerald-950/20 border-b border-slate-200/80 dark:border-slate-800/80">
+                        پس از کامنت، منشن یا Approve منتظر اقدام بعدی ({group.reviewedWaitingOnAuthor.length})
+                      </div>
+                    )}
+                    <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+                      {group.reviewedWaitingOnAuthor.map((item) => (
+                        <WaitingItemRow
+                          key={`${group.person.id}-rev-${item.id}`}
+                          item={item}
+                          person={group.person}
+                          isCurrentMe={isMe}
+                          density={density}
+                          onSelectItem={onSelectItem}
+                          onSelectItemById={onSelectItemById}
+                        />
+                      ))}
+                    </ul>
                   </div>
                 )}
-                <ul className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
-                  {group.reviewedWaitingOnAuthor.map((item) => (
-                    <WaitingItemRow
-                      key={`${group.person.id}-rev-${item.id}`}
-                      item={item}
-                      personId={group.person.id}
-                      onSelectItem={onSelectItem}
-                      onSelectItemById={onSelectItemById}
-                    />
-                  ))}
-                </ul>
-              </div>
+              </>
             )}
           </section>
         );

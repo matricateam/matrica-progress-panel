@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertTriangle,
   ArrowUpLeft,
   Check,
   CheckCircle2,
@@ -21,6 +22,8 @@ import {
   formatRepoRef,
   isSafeExternalUrl,
 } from '../utils/formatters';
+import { getSlaBadgeInfo } from '../utils/itemMeta';
+import { PriorityChips } from './IssueCardRow';
 import { PersonAvatar } from './PersonAvatar';
 
 interface ItemDetailDrawerProps {
@@ -28,6 +31,9 @@ interface ItemDetailDrawerProps {
   onClose: () => void;
   onSelectItemById?: (itemId: string) => void;
 }
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function reviewStateLabel(state: string): { label: string; colorClass: string } {
   switch (state) {
@@ -47,14 +53,60 @@ export function ItemDetailDrawer({
   onClose,
   onSelectItemById,
 }: ItemDetailDrawerProps) {
+  const titleId = useId();
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!item) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+
+    previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const focusTimer = window.setTimeout(() => {
+      closeButtonRef.current?.focus();
+    }, 30);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !drawerRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !drawerRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = prevOverflow;
+      previouslyFocusedRef.current?.focus?.();
+    };
   }, [item, onClose]);
+
+  const sla = item
+    ? getSlaBadgeInfo(item.waitingSince, item.pendingCategory, item.pendingKind)
+    : null;
 
   return (
     <AnimatePresence>
@@ -66,28 +118,34 @@ export function ItemDetailDrawer({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onClick={onClose}
-            className="fixed inset-0 bg-slate-950/35 dark:bg-slate-950/65"
+            aria-hidden="true"
+            className="fixed inset-0 bg-slate-950/40 dark:bg-slate-950/70 backdrop-blur-[1px]"
           />
 
           <motion.aside
+            ref={drawerRef}
             role="dialog"
             aria-modal="true"
-            aria-label={item.title}
-            initial={{ x: '-100%', opacity: 0.9 }}
+            aria-labelledby={titleId}
+            initial={{ x: '-100%', opacity: 0.92 }}
             animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '-100%', opacity: 0.9 }}
+            exit={{ x: '-100%', opacity: 0.92 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="relative z-10 w-full max-w-lg h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden"
+            className="relative z-10 w-full max-w-lg h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
           >
-            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-                <span dir="ltr" className="font-mono font-medium text-slate-700 dark:text-slate-300 truncate">
+                <span
+                  dir="ltr"
+                  className="font-mono font-medium text-slate-700 dark:text-slate-300 truncate"
+                  title={item.repoName}
+                >
                   {item.repoName}
                 </span>
                 {item.number !== null && (
                   <>
                     <span aria-hidden="true">/</span>
-                    <span dir="ltr" className="font-mono tabular-nums">
+                    <span dir="ltr" className="font-mono tabular-nums shrink-0">
                       {item.kind === 'pull_request' ? `PR #${item.number}` : `#${item.number}`}
                     </span>
                   </>
@@ -107,22 +165,45 @@ export function ItemDetailDrawer({
                   </a>
                 )}
                 <button
+                  ref={closeButtonRef}
                   type="button"
                   onClick={onClose}
                   aria-label="بستن جزئیات"
-                  className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors cursor-pointer"
+                  className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
-              <div className="space-y-2">
-                <div className={`text-xs font-semibold ${PENDING_KIND_META[item.pendingKind].textClass}`}>
-                  {PENDING_KIND_META[item.pendingKind].label}
+            <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-6 space-y-6">
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
+                  >
+                    {PENDING_KIND_META[item.pendingKind].label}
+                  </span>
+                  <PriorityChips item={item} />
+                  {sla && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] tabular-nums ${sla.badgeClass}`}
+                      title={sla.label}
+                    >
+                      {sla.tier === 'urgent' ? (
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                      ) : (
+                        <Clock className="w-3 h-3 shrink-0 opacity-75" />
+                      )}
+                      <span dir="ltr">{sla.durationText}</span>
+                    </span>
+                  )}
                 </div>
-                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-50 leading-snug">
+
+                <h2
+                  id={titleId}
+                  className="text-lg font-bold text-slate-900 dark:text-slate-50 leading-snug"
+                >
                   {item.title}
                 </h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400 leading-6">
@@ -181,8 +262,9 @@ export function ItemDetailDrawer({
                                           ? 'Reviewer تعیین نشده'
                                           : 'مسئول تعیین نشده'}
                                     </span>
-                                    {showSourceRef && sourceRef && (
-                                      isSafeExternalUrl(act.sourceUrl) ? (
+                                    {showSourceRef &&
+                                      sourceRef &&
+                                      (isSafeExternalUrl(act.sourceUrl) ? (
                                         <a
                                           href={act.sourceUrl}
                                           target="_blank"
@@ -193,11 +275,13 @@ export function ItemDetailDrawer({
                                           {sourceRef}
                                         </a>
                                       ) : (
-                                        <span dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                        <span
+                                          dir="ltr"
+                                          className="font-mono text-[11px] text-slate-500 dark:text-slate-400"
+                                        >
                                           {sourceRef}
                                         </span>
-                                      )
-                                    )}
+                                      ))}
                                   </div>
                                   {act.actor?.handle && (
                                     <div dir="ltr" className="font-mono text-xs text-slate-500">
@@ -211,7 +295,9 @@ export function ItemDetailDrawer({
                                   )}
                                 </div>
                               </div>
-                              <span className={`text-xs font-medium whitespace-nowrap shrink-0 ${actMeta.textClass}`}>
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 ${actMeta.badgeClass}`}
+                              >
                                 {actMeta.shortLabel}
                               </span>
                             </li>
@@ -239,7 +325,9 @@ export function ItemDetailDrawer({
                                 )}
                               </div>
                             </div>
-                            <span className={`text-xs font-medium ${PENDING_KIND_META[item.pendingKind].textClass}`}>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${PENDING_KIND_META[item.pendingKind].badgeClass}`}
+                            >
                               {PENDING_KIND_META[item.pendingKind].shortLabel}
                             </span>
                           </li>
@@ -257,7 +345,7 @@ export function ItemDetailDrawer({
                           : item.pendingKind === 'blocked'
                             ? 'این ایشو در وضعیت Blocked است و منتظر رفع مانع است.'
                             : item.pendingKind === 'backlog'
-                              ? 'این ایشو در صف Backlog است و هنوز به فردی واگذار نشده است.'
+                              ? 'این ایشو در صف Backlog است و فعلاً اقدام فعالی برای آن ثبت نشده است.'
                               : item.pendingKind === 'completed'
                                 ? 'این مورد تکمیل شده است.'
                                 : 'هنوز شخصی برای پیاده‌سازی این ایشو Assign نشده است.'}
@@ -303,12 +391,11 @@ export function ItemDetailDrawer({
                             <span className="font-medium text-slate-900 dark:text-slate-100">
                               {m.mentioned.displayName}
                             </span>
-                            {m.mentionedBy && (
-                              <span> توسط {m.mentionedBy.displayName}</span>
-                            )}
+                            {m.mentionedBy && <span> توسط {m.mentionedBy.displayName}</span>}
                             <span className="text-slate-400 dark:text-slate-500">
                               {' '}
-                              ({m.source === 'pull_request' && m.prNumber
+                              (
+                              {m.source === 'pull_request' && m.prNumber
                                 ? `کامنت ${formatRepoRef(m.prRepoName, item.repoName, m.prNumber, 'pull_request')}`
                                 : 'کامنت ایشو'}
                               )
@@ -329,9 +416,7 @@ export function ItemDetailDrawer({
                   <div className="space-y-1">
                     <h3 className="text-xs font-semibold text-indigo-700 dark:text-indigo-400 inline-flex items-center gap-1.5">
                       <Link2 className="w-3.5 h-3.5" />
-                      <span>
-                        وابسته به اقدام در موارد دیگر ({item.externalWaitingOn!.length})
-                      </span>
+                      <span>وابسته به اقدام در موارد دیگر ({item.externalWaitingOn!.length})</span>
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-5">
                       تکمیل این مورد منتظر انجام پیش‌نیازها توسط افراد زیر در ایشوها یا Pull Requestهای دیگر است.
@@ -372,13 +457,18 @@ export function ItemDetailDrawer({
                                 <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
                                   {ext.person ? ext.person.displayName : 'بدون مسئول / Reviewer'}
                                 </span>
-                                <span className={`text-xs font-medium ${extMeta.textClass}`}>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${extMeta.badgeClass}`}
+                                >
                                   {extMeta.shortLabel}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1.5 flex-wrap text-xs text-slate-600 dark:text-slate-300">
                                 {targetRef && (
-                                  <span dir="ltr" className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                                  <span
+                                    dir="ltr"
+                                    className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                                  >
                                     {targetRef}
                                   </span>
                                 )}
@@ -448,7 +538,10 @@ export function ItemDetailDrawer({
                         <li key={dep.id} className="py-2.5 flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2 min-w-0 text-xs">
                             {depRef && (
-                              <span dir="ltr" className="font-mono font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                              <span
+                                dir="ltr"
+                                className="font-mono font-medium text-slate-500 dark:text-slate-400 shrink-0"
+                              >
                                 {depRef}
                               </span>
                             )}
@@ -515,7 +608,6 @@ export function ItemDetailDrawer({
                 </div>
               )}
 
-              {/* Task Prerequisites & Dependencies (including post-Code-Review dependencies) */}
               <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5">
@@ -694,7 +786,11 @@ export function ItemDetailDrawer({
                     <div className="flex items-center gap-2 flex-wrap text-xs text-slate-700 dark:text-slate-300">
                       {item.labels.map((label, idx) => (
                         <span key={label.name} className="inline-flex items-center gap-1.5">
-                          {idx > 0 && <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>}
+                          {idx > 0 && (
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                              ·
+                            </span>
+                          )}
                           <span>{label.name}</span>
                         </span>
                       ))}
