@@ -3758,7 +3758,11 @@ async function fetchGitHubProjectStatusUncached(
       rawPrereqs.push(...collectPrTextPrerequisites(fullPr, openPrByRepoAndHeadRef));
     }
 
+    const isReady = projectStatus?.trim().toLowerCase() === 'ready';
     for (const extra of extraRawPrereqsByIssueContentId.get(content.id) || []) {
+      // A PR owned by another issue can reference a Ready issue for context.
+      // Keep explicit blockers collected above without treating that link as a blocker.
+      if (isReady && extra.source === 'linked_pr_issue') continue;
       rawPrereqs.push(extra);
     }
 
