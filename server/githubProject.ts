@@ -97,12 +97,30 @@ interface ResolvedUserCacheEntry {
   expiresAt: number;
 }
 
+interface OpenIssueDetailsCacheEntry {
+  comments: RawIssueNode['comments'];
+  timelineItems: RawIssueNode['timelineItems'];
+  fetchedAtMs: number;
+  expiresAt: number;
+}
+
+interface PrVersionCacheEntry {
+  node: RawPrNode;
+  fetchedAtMs: number;
+  expiresAt: number;
+}
+
 const EXTERNAL_REF_OPEN_TTL_MS = 5 * 60 * 1000;
 const EXTERNAL_REF_TERMINAL_TTL_MS = 60 * 60 * 1000;
 const EXTERNAL_REF_NEGATIVE_TTL_MS = 2 * 60 * 1000;
 const MAX_EXTERNAL_REF_CACHE_ENTRIES = 400;
+const OPEN_ISSUE_DETAILS_TTL_MS = 10 * 60 * 1000;
+const MAX_OPEN_ISSUE_DETAILS_CACHE_ENTRIES = 400;
+const PR_VERSION_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_PR_VERSION_CACHE_ENTRIES = 300;
 
-const CORE_REQUEST_TIMEOUT_MS = 14_000;
+const CORE_REQUEST_TIMEOUT_MS = 15_000;
+const OPEN_ISSUE_DETAILS_BUDGET_MS = 9_000;
 const OPTIONAL_BLOCKED_BY_BUDGET_MS = 4_500;
 const OPTIONAL_MENTIONS_BUDGET_MS = 3_000;
 const OPTIONAL_EXTERNAL_REFS_BUDGET_MS = 5_000;
@@ -114,6 +132,8 @@ const globalCache = globalThis as typeof globalThis & {
   __githubUserResolutionCache?: Map<string, ResolvedUserCacheEntry>;
   __githubExternalRefCacheV2?: Map<string, ExternalRefCacheRecord>;
   __githubBlockedByCache?: Map<string, BlockedByCacheEntry>;
+  __githubOpenIssueDetailsCache?: Map<string, OpenIssueDetailsCacheEntry>;
+  __githubPrVersionCache?: Map<string, PrVersionCacheEntry>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
 const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
@@ -121,6 +141,8 @@ const inFlightRequests = (globalCache.__githubProjectInFlightV2 ??= new Map());
 const userResolutionCache = (globalCache.__githubUserResolutionCache ??= new Map());
 const externalRefCache = (globalCache.__githubExternalRefCacheV2 ??= new Map());
 const blockedByCache = (globalCache.__githubBlockedByCache ??= new Map());
+const openIssueDetailsCache = (globalCache.__githubOpenIssueDetailsCache ??= new Map());
+const prVersionCache = (globalCache.__githubPrVersionCache ??= new Map());
 
 export class GitHubProjectError extends Error {
   code: 'UNAUTHORIZED' | 'FORBIDDEN' | 'PROJECT_NOT_FOUND' | 'RATE_LIMITED' | 'API_ERROR';
@@ -229,7 +251,7 @@ interface RawPrNode extends RawPrStub {
 
 interface RawRepoWithPrIds extends RawRepoBase {
   pullRequests?: {
-    nodes?: Array<{ id: string } | null> | null;
+    nodes?: Array<{ id: string; updatedAt?: string } | null> | null;
   } | null;
 }
 
@@ -1306,6 +1328,7 @@ query ProjectRepos($projectId: ID!) {
           pullRequests(first: 20, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
             nodes {
               id
+              updatedAt
             }
           }
         }
@@ -1317,14 +1340,13 @@ query ProjectRepos($projectId: ID!) {
 
 const PROJECT_DETAILS_QUERY = `
 ${PR_STUB_FRAGMENT}
-${TIMELINE_PR_STUB_FRAGMENT}
 query ProjectDetails($projectId: ID!, $cursor: String) {
   node(id: $projectId) {
     ... on ProjectV2 {
       id
       title
       url
-      items(first: 40, after: $cursor) {
+      items(first: 80, after: $cursor) {
         pageInfo {
           hasNextPage
           endCursor
@@ -1398,50 +1420,6 @@ query ProjectDetails($projectId: ID!, $cursor: String) {
                   color
                 }
               }
-              comments(last: 10) {
-                nodes {
-                  createdAt
-                  body
-                  author {
-                    __typename
-                    login
-                    avatarUrl
-                    ... on User {
-                      name
-                    }
-                  }
-                }
-              }
-              timelineItems(first: 15, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT, CROSS_REFERENCED_EVENT]) {
-                nodes {
-                  __typename
-                  ... on ConnectedEvent {
-                    subject {
-                      __typename
-                      ... on PullRequest {
-                        ...TimelinePrStubFields
-                      }
-                    }
-                  }
-                  ... on DisconnectedEvent {
-                    subject {
-                      __typename
-                      ... on PullRequest {
-                        id
-                      }
-                    }
-                  }
-                  ... on CrossReferencedEvent {
-                    willCloseTarget
-                    source {
-                      __typename
-                      ... on PullRequest {
-                        ...TimelinePrStubFields
-                      }
-                    }
-                  }
-                }
-              }
             }
             ... on PullRequest {
               ...PrStubFields
@@ -1468,6 +1446,71 @@ query ProjectDetails($projectId: ID!, $cursor: String) {
   }
 }
 `;
+
+const FETCH_OPEN_ISSUE_DETAILS_QUERY = `
+${TIMELINE_PR_STUB_FRAGMENT}
+query FetchOpenIssueDetails($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    __typename
+    ... on Issue {
+      id
+      comments(last: 10) {
+        nodes {
+          createdAt
+          body
+          author {
+            __typename
+            login
+            avatarUrl
+            ... on User {
+              name
+            }
+          }
+        }
+      }
+      timelineItems(first: 15, itemTypes: [CONNECTED_EVENT, DISCONNECTED_EVENT, CROSS_REFERENCED_EVENT]) {
+        nodes {
+          __typename
+          ... on ConnectedEvent {
+            subject {
+              __typename
+              ... on PullRequest {
+                ...TimelinePrStubFields
+              }
+            }
+          }
+          ... on DisconnectedEvent {
+            subject {
+              __typename
+              ... on PullRequest {
+                id
+              }
+            }
+          }
+          ... on CrossReferencedEvent {
+            willCloseTarget
+            source {
+              __typename
+              ... on PullRequest {
+                ...TimelinePrStubFields
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+interface OpenIssueDetailsByIdsData {
+  nodes?: Array<{
+    __typename?: string;
+    id?: string;
+    comments?: RawIssueNode['comments'];
+    timelineItems?: RawIssueNode['timelineItems'];
+  } | null> | null;
+}
 
 interface ProjectDetailsPage {
   node?: {
@@ -2487,44 +2530,229 @@ async function fetchFullPullRequestsByIds(
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
   budget?: SyncDeadlineBudget,
+  options?: {
+    updatedAtById?: ReadonlyMap<string, string>;
+    forceRefresh?: boolean;
+  },
 ): Promise<Map<string, RawPrNode>> {
   const result = new Map<string, RawPrNode>();
   const uniqueIds = Array.from(new Set(ids)).filter(Boolean);
   if (uniqueIds.length === 0) return result;
 
-  // Smaller PR batches (15 vs 25) with bounded concurrency (3) keep each GraphQL
-  // payload lightweight while eliminating the sequential batch waterfall.
-  const BATCH_SIZE = 15;
-  const batches: string[][] = [];
-  for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
-    batches.push(uniqueIds.slice(i, i + BATCH_SIZE));
+  const now = Date.now();
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const updatedAtById = options?.updatedAtById;
+  const uncachedIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const version = updatedAtById?.get(id);
+    if (!forceRefresh && version) {
+      const cached = prVersionCache.get(`${id}:${version}`);
+      if (cached && cached.expiresAt > now) {
+        result.set(id, cached.node);
+        continue;
+      }
+    }
+    uncachedIds.push(id);
   }
 
+  if (uncachedIds.length === 0) return result;
+
+  // Lightweight PR batches (10 PRs) at concurrency 4 stay well below GitHub's
+  // per-query GraphQL timeout cliff while maximizing throughput.
+  const BATCH_SIZE = 10;
+  const batches: string[][] = [];
+  for (let i = 0; i < uncachedIds.length; i += BATCH_SIZE) {
+    batches.push(uncachedIds.slice(i, i + BATCH_SIZE));
+  }
+
+  let firstError: unknown = null;
+  let succeededBatches = 0;
   const batchResults = await runWithConcurrencyLimit(
     batches,
-    3,
-    (batch) =>
-      githubGraphQL<PullRequestsByIdsData>(
-        token,
-        FETCH_PRS_BY_IDS_QUERY,
-        { ids: batch },
-        tracker,
-        signal,
-        { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
-      ),
+    4,
+    async (batch) => {
+      try {
+        const data = await githubGraphQL<PullRequestsByIdsData>(
+          token,
+          FETCH_PRS_BY_IDS_QUERY,
+          { ids: batch },
+          tracker,
+          signal,
+          { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
+        );
+        succeededBatches += 1;
+        return data;
+      } catch (err) {
+        if (!firstError) firstError = err;
+        // Never swallow auth or rate-limit errors
+        if (
+          err instanceof GitHubProjectError &&
+          (err.code === 'UNAUTHORIZED' || err.code === 'FORBIDDEN' || err.code === 'RATE_LIMITED')
+        ) {
+          throw err;
+        }
+        return undefined;
+      }
+    },
     signal,
   );
 
+  // If every single uncached batch failed and we have no partial PR data, surface the failure
+  if (succeededBatches === 0 && result.size === 0 && firstError) {
+    throw firstError;
+  }
+
+  const fetchedAtMs = Date.now();
   for (const data of batchResults) {
     if (!data) continue;
     for (const node of data.nodes || []) {
       if (node && node.id && node.__typename === 'PullRequest') {
         result.set(node.id, node);
+        if (node.updatedAt) {
+          const cacheKey = `${node.id}:${node.updatedAt}`;
+          if (prVersionCache.size >= MAX_PR_VERSION_CACHE_ENTRIES) {
+            const oldestKey = prVersionCache.keys().next().value;
+            if (oldestKey) prVersionCache.delete(oldestKey);
+          }
+          prVersionCache.set(cacheKey, {
+            node,
+            fetchedAtMs,
+            expiresAt: fetchedAtMs + PR_VERSION_CACHE_TTL_MS,
+          });
+        }
       }
     }
   }
 
   return result;
+}
+
+async function fetchOpenIssueDetailsByIds(
+  token: string,
+  issues: Array<{ id: string; updatedAt: string }>,
+  tracker?: RateLimitTracker,
+  signal?: AbortSignal,
+  forceRefresh = false,
+  budget?: SyncDeadlineBudget,
+): Promise<{
+  detailsById: Map<string, { comments: RawIssueNode['comments']; timelineItems: RawIssueNode['timelineItems'] }>;
+  incomplete: boolean;
+}> {
+  const detailsById = new Map<
+    string,
+    { comments: RawIssueNode['comments']; timelineItems: RawIssueNode['timelineItems'] }
+  >();
+  if (issues.length === 0) return { detailsById, incomplete: false };
+
+  const now = Date.now();
+  const seen = new Set<string>();
+  const toQuery: Array<{ id: string; updatedAt: string }> = [];
+
+  for (const entry of issues) {
+    if (!entry.id || seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    const cacheKey = `${entry.id}:${entry.updatedAt || ''}`;
+    const cached = openIssueDetailsCache.get(cacheKey);
+    const isVeryFresh = cached && now - cached.fetchedAtMs < 25_000;
+    if (cached && cached.expiresAt > now && (!forceRefresh || isVeryFresh)) {
+      detailsById.set(entry.id, {
+        comments: cached.comments,
+        timelineItems: cached.timelineItems,
+      });
+      continue;
+    }
+    toQuery.push(entry);
+  }
+
+  if (toQuery.length === 0) return { detailsById, incomplete: false };
+
+  const scoped = budget
+    ? budget.createScopedController(signal, OPEN_ISSUE_DETAILS_BUDGET_MS, 5_000)
+    : null;
+
+  if (scoped && scoped.effectiveBudgetMs < 1_500) {
+    scoped.cleanup();
+    return { detailsById, incomplete: true };
+  }
+
+  const updatedAtById = new Map<string, string>(toQuery.map((e) => [e.id, e.updatedAt]));
+  const BATCH_SIZE = 15;
+  const batches: string[][] = [];
+  for (let i = 0; i < toQuery.length; i += BATCH_SIZE) {
+    batches.push(toQuery.slice(i, i + BATCH_SIZE).map((e) => e.id));
+  }
+
+  let failedBatches = 0;
+  let completedBatches = 0;
+  const effectiveSignal = scoped ? scoped.controller.signal : signal;
+
+  try {
+    await runWithConcurrencyLimit(
+      batches,
+      3,
+      async (batch) => {
+        if (effectiveSignal?.aborted) {
+          failedBatches += 1;
+          return;
+        }
+        try {
+          const data = await githubGraphQL<OpenIssueDetailsByIdsData>(
+            token,
+            FETCH_OPEN_ISSUE_DETAILS_QUERY,
+            { ids: batch },
+            tracker,
+            effectiveSignal,
+            {
+              timeoutMs: Math.min(
+                OPEN_ISSUE_DETAILS_BUDGET_MS,
+                scoped ? scoped.effectiveBudgetMs : OPEN_ISSUE_DETAILS_BUDGET_MS,
+              ),
+              maxRetries: 1,
+              budget,
+            },
+          );
+          const fetchedAtMs = Date.now();
+          for (const node of data.nodes || []) {
+            if (!node || node.__typename !== 'Issue' || !node.id) continue;
+            const detail = {
+              comments: node.comments ?? { nodes: [] },
+              timelineItems: node.timelineItems ?? { nodes: [] },
+            };
+            detailsById.set(node.id, detail);
+            const updatedAt = updatedAtById.get(node.id) || '';
+            const cacheKey = `${node.id}:${updatedAt}`;
+            if (openIssueDetailsCache.size >= MAX_OPEN_ISSUE_DETAILS_CACHE_ENTRIES) {
+              const oldestKey = openIssueDetailsCache.keys().next().value;
+              if (oldestKey) openIssueDetailsCache.delete(oldestKey);
+            }
+            openIssueDetailsCache.set(cacheKey, {
+              ...detail,
+              fetchedAtMs,
+              expiresAt: fetchedAtMs + OPEN_ISSUE_DETAILS_TTL_MS,
+            });
+          }
+          completedBatches += 1;
+        } catch (err) {
+          if (
+            err instanceof GitHubProjectError &&
+            (err.code === 'UNAUTHORIZED' || err.code === 'FORBIDDEN' || err.code === 'RATE_LIMITED')
+          ) {
+            throw err;
+          }
+          failedBatches += 1;
+        }
+      },
+      effectiveSignal,
+    );
+  } finally {
+    scoped?.cleanup();
+  }
+
+  return {
+    detailsById,
+    incomplete: failedBatches > 0 || completedBatches < batches.length,
+  };
 }
 
 async function resolveUnknownMentionedUsers(
@@ -3329,6 +3557,7 @@ async function fetchGitHubProjectStatusUncached(
     }
   };
 
+  const syncPhaseStartMs = Date.now();
   const [reposPage] = await Promise.all([
     githubGraphQL<ProjectDetailsPage>(
       token,
@@ -3340,12 +3569,17 @@ async function fetchGitHubProjectStatusUncached(
     ),
     fetchAllItemPages(),
   ]);
+  const pagesDoneMs = Date.now();
 
+  const prUpdatedAtById = new Map<string, string>();
   for (const repoNode of reposPage.node?.repositories?.nodes || []) {
     if (!repoNode) continue;
     registerRepo(repoNode);
     for (const prRef of repoNode.pullRequests?.nodes || []) {
-      if (prRef?.id) repoOpenPrIds.push(prRef.id);
+      if (prRef?.id) {
+        repoOpenPrIds.push(prRef.id);
+        if (prRef.updatedAt) prUpdatedAtById.set(prRef.id, prRef.updatedAt);
+      }
     }
   }
 
@@ -3358,39 +3592,43 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
-  // Collect all unique OPEN PR IDs that need full review/commit/body/closing-ref details
-  const prIdsToEnrich = new Set<string>(repoOpenPrIds);
+  // Collect open PR IDs and open Issues that need full details (comments/timelines/blockedBy)
+  // Closed/done issues keep their core fields + body without expensive comments/timeline scans.
+  const initialPrIdsToEnrich = new Set<string>(repoOpenPrIds);
   const openIssueContentIdsForBlockedBy: string[] = [];
+  const openIssuesNeedingDetails: Array<{ id: string; updatedAt: string }> = [];
+  const openIssueNodeById = new Map<string, RawIssueNode>();
   for (const item of rawItems) {
     const content = item.content;
     if (!content) continue;
     if (content.__typename === 'PullRequest') {
-      if (content.state === 'OPEN') prIdsToEnrich.add(content.id);
+      if (content.state === 'OPEN') {
+        initialPrIdsToEnrich.add(content.id);
+        if (content.updatedAt) prUpdatedAtById.set(content.id, content.updatedAt);
+      }
     } else if (content.__typename === 'Issue') {
       const { status } = extractProjectFields(item);
       if (content.state === 'CLOSED' || isDoneStatus(status)) continue;
       openIssueContentIdsForBlockedBy.push(content.id);
-      for (const ev of content.timelineItems?.nodes || []) {
-        if (!ev) continue;
-        if (
-          ev.__typename === 'ConnectedEvent' &&
-          ev.subject?.__typename === 'PullRequest' &&
-          ev.subject.state === 'OPEN'
-        ) {
-          prIdsToEnrich.add(ev.subject.id);
-        } else if (
-          ev.__typename === 'CrossReferencedEvent' &&
-          ev.source?.__typename === 'PullRequest' &&
-          ev.source.state === 'OPEN'
-        ) {
-          prIdsToEnrich.add(ev.source.id);
-        }
-      }
+      openIssuesNeedingDetails.push({ id: content.id, updatedAt: content.updatedAt });
+      openIssueNodeById.set(content.id, content);
     }
   }
 
-  const [fullPrById, blockedByResult] = await Promise.all([
-    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker, signal, budget),
+  // Fetch open-issue comments/timelines, open PRs, and native blockedBy ALL IN PARALLEL
+  const [openIssueDetailsResult, fullPrById, blockedByResult] = await Promise.all([
+    fetchOpenIssueDetailsByIds(
+      token,
+      openIssuesNeedingDetails,
+      tracker,
+      signal,
+      forceRefresh,
+      budget,
+    ),
+    fetchFullPullRequestsByIds(token, Array.from(initialPrIdsToEnrich), tracker, signal, budget, {
+      updatedAtById: prUpdatedAtById,
+      forceRefresh,
+    }),
     fetchNativeBlockedBy(
       token,
       openIssueContentIdsForBlockedBy,
@@ -3402,6 +3640,59 @@ async function fetchGitHubProjectStatusUncached(
     ),
   ]);
   const nativeBlockedByMap = blockedByResult.map;
+
+  // Merge fetched comments/timelineItems onto open issues & collect any extra cross-repo open PRs
+  const extraPrIdsToEnrich = new Set<string>();
+  for (const [issueId, issueNode] of openIssueNodeById.entries()) {
+    const detail = openIssueDetailsResult.detailsById.get(issueId);
+    if (detail) {
+      if (!issueNode.comments?.nodes?.length && detail.comments) {
+        issueNode.comments = detail.comments;
+      }
+      if (!issueNode.timelineItems?.nodes?.length && detail.timelineItems) {
+        issueNode.timelineItems = detail.timelineItems;
+      }
+    }
+    for (const ev of issueNode.timelineItems?.nodes || []) {
+      if (!ev) continue;
+      if (
+        ev.__typename === 'ConnectedEvent' &&
+        ev.subject?.__typename === 'PullRequest' &&
+        ev.subject.state === 'OPEN' &&
+        !fullPrById.has(ev.subject.id)
+      ) {
+        extraPrIdsToEnrich.add(ev.subject.id);
+        if (ev.subject.updatedAt) prUpdatedAtById.set(ev.subject.id, ev.subject.updatedAt);
+      } else if (
+        ev.__typename === 'CrossReferencedEvent' &&
+        ev.source?.__typename === 'PullRequest' &&
+        ev.source.state === 'OPEN' &&
+        !fullPrById.has(ev.source.id)
+      ) {
+        extraPrIdsToEnrich.add(ev.source.id);
+        if (ev.source.updatedAt) prUpdatedAtById.set(ev.source.id, ev.source.updatedAt);
+      }
+    }
+  }
+
+  if (extraPrIdsToEnrich.size > 0 && budget.hasAtLeast(3_500)) {
+    try {
+      const extraPrs = await fetchFullPullRequestsByIds(
+        token,
+        Array.from(extraPrIdsToEnrich),
+        tracker,
+        signal,
+        budget,
+        { updatedAtById: prUpdatedAtById, forceRefresh },
+      );
+      for (const [id, pr] of extraPrs.entries()) {
+        fullPrById.set(id, pr);
+      }
+    } catch {
+      // Extra cross-repo timeline PRs are non-fatal; stubs from timelineItems remain available
+    }
+  }
+  const parallelEnrichDoneMs = Date.now();
 
   const allRepoOpenPrs: RawPrNode[] = [];
   for (const prId of repoOpenPrIds) {
@@ -4391,9 +4682,17 @@ async function fetchGitHubProjectStatusUncached(
   const resolvedExternalRefs = externalRefEnrichment.resolvedMap;
   const enrichmentStatus: SyncEnrichmentStatus = {
     ...externalRefEnrichment.status,
+    openIssuesIncomplete: openIssueDetailsResult.incomplete,
     blockedByIncomplete: blockedByResult.incomplete,
     mentionsIncomplete,
   };
+
+  const totalSyncMs = Date.now() - syncPhaseStartMs;
+  if (totalSyncMs >= 8_000) {
+    console.warn(
+      `[github-sync] slow sync total=${totalSyncMs}ms pages=${pagesDoneMs - syncPhaseStartMs}ms(${pagesFetched}p/${rawItems.length}i) parallel=${parallelEnrichDoneMs - pagesDoneMs}ms(openIssues=${openIssuesNeedingDetails.length},prs=${fullPrById.size}) extRefs=${externalRefEnrichment.status.externalRefsResolved}/${externalRefEnrichment.status.externalRefsTotal}`,
+    );
+  }
 
   const resolutionCtx: DependencyResolutionContext = {
     ...baseResolutionCtx,

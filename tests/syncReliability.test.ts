@@ -306,9 +306,10 @@ test('SyncDeadlineBudget scopes optional enrichment without aborting parent sign
   assert.equal(isRetryableGitHubError({ httpStatus: 502, parentSignalAborted: true }), false);
 });
 
-test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserves cross-repo links as unknown, recovers on transient 502, and resolves Gateway#55/Control#84 cleanly', async () => {
+test('fetchGitHubProjectStatus decouples heavy timelines from ProjectDetails, skips closed issues, succeeds when optional enrichments fail, recovers on transient 502, and resolves Gateway#55/Control#84 cleanly', async () => {
   const originalFetch = globalThis.fetch;
   let projectDetailsAttempts = 0;
+  const openIssueDetailsRequestedIds: string[] = [];
   let mode: 'normal_with_enrichment_failures' | 'all_504' = 'normal_with_enrichment_failures';
 
   const makeGraphqlResponse = (data: unknown, status = 200) =>
@@ -323,7 +324,10 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
     });
 
   globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body || '{}')) as { query?: string };
+    const body = JSON.parse(String(init?.body || '{}')) as {
+      query?: string;
+      variables?: { ids?: string[] };
+    };
     const query = body.query || '';
 
     if (mode === 'all_504') {
@@ -381,6 +385,16 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
     }
 
     if (query.includes('ProjectDetails')) {
+      assert.equal(
+        query.includes('timelineItems'),
+        false,
+        'ProjectDetails must stay lightweight and never query timelineItems inline',
+      );
+      assert.equal(
+        query.includes('comments('),
+        false,
+        'ProjectDetails must stay lightweight and never query comments inline',
+      );
       projectDetailsAttempts += 1;
       // Inject a transient 502 on the very first attempt to verify bounded core retry
       if (projectDetailsAttempts === 1) {
@@ -431,8 +445,6 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
                   },
                   assignees: { nodes: [] },
                   labels: { nodes: [] },
-                  comments: { nodes: [] },
-                  timelineItems: { nodes: [] },
                 },
               },
               {
@@ -467,8 +479,6 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
                   },
                   assignees: { nodes: [] },
                   labels: { nodes: [] },
-                  comments: { nodes: [] },
-                  timelineItems: { nodes: [] },
                 },
               },
               {
@@ -506,8 +516,40 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
                   },
                   assignees: { nodes: [] },
                   labels: { nodes: [] },
-                  comments: { nodes: [] },
-                  timelineItems: { nodes: [] },
+                },
+              },
+              {
+                id: 'PVTI_closed_99',
+                createdAt: '2026-03-10T10:00:00Z',
+                updatedAt: '2026-03-15T12:00:00Z',
+                fieldValues: {
+                  nodes: [
+                    {
+                      __typename: 'ProjectV2ItemFieldSingleSelectValue',
+                      name: 'Done',
+                      field: { name: 'Status' },
+                    },
+                  ],
+                },
+                content: {
+                  __typename: 'Issue',
+                  id: 'I_closed_99',
+                  number: 99,
+                  title: 'Already completed historical issue',
+                  body: 'Finished work',
+                  url: 'https://github.com/matricateam/matrica-infra/issues/99',
+                  state: 'CLOSED',
+                  createdAt: '2026-03-10T10:00:00Z',
+                  updatedAt: '2026-03-15T12:00:00Z',
+                  author: { __typename: 'User', login: 'alice', name: 'Alice' },
+                  repository: {
+                    id: 'R_infra',
+                    name: 'matrica-infra',
+                    nameWithOwner: 'matricateam/matrica-infra',
+                    url: 'https://github.com/matricateam/matrica-infra',
+                  },
+                  assignees: { nodes: [] },
+                  labels: { nodes: [] },
                 },
               },
             ],
@@ -517,6 +559,10 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
     }
 
     // Optional enrichments fail with 504 -> must NEVER prevent core sync from succeeding
+    if (query.includes('FetchOpenIssueDetails')) {
+      openIssueDetailsRequestedIds.push(...(body.variables?.ids || []));
+      return new Response('Gateway Timeout', { status: 504 });
+    }
     if (query.includes('FetchIssueBlockedBy')) {
       return new Response('Gateway Timeout', { status: 504 });
     }
@@ -536,8 +582,13 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
     assert.equal(fresh.schemaVersion, SNAPSHOT_SCHEMA_VERSION);
     assert.equal(fresh.isStale, false);
     assert.ok(fresh.lastSuccessfulSyncAt);
+    assert.equal(fresh.enrichmentStatus?.openIssuesIncomplete, true);
     assert.equal(fresh.enrichmentStatus?.externalRefsIncomplete, true);
     assert.equal(fresh.enrichmentStatus?.blockedByIncomplete, true);
+
+    // Closed/done issue must never be queried for heavy comments/timelineItems
+    assert.equal(openIssueDetailsRequestedIds.includes('I_closed_99'), false);
+    assert.equal(openIssueDetailsRequestedIds.includes('I_infra_13'), true);
 
     // 2. matrica-infra#13 preserves exact cross-repo URLs and keeps un-enriched external refs as 'unknown'
     const infra13 = fresh.items.find((it) => it.repoName === 'matrica-infra' && it.number === 13);
@@ -614,3 +665,253 @@ test('fetchGitHubProjectStatus succeeds when optional enrichments fail, preserve
     globalThis.fetch = originalFetch;
   }
 });
+
+test('fetchGitHubProjectStatus merges open-issue comments and connected PR timeline details from FetchOpenIssueDetails', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedOpenIssueIds: string[] = [];
+  const requestedPrIds: string[] = [];
+
+  const makeGraphqlResponse = (data: unknown) =>
+    new Response(JSON.stringify({ data }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-ratelimit-limit': '5000',
+        'x-ratelimit-remaining': '4900',
+        'x-ratelimit-used': '100',
+      },
+    });
+
+  globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body || '{}')) as {
+      query?: string;
+      variables?: { ids?: string[] };
+    };
+    const query = body.query || '';
+
+    if (query.includes('DiscoverProjects')) {
+      return makeGraphqlResponse({
+        ownerUser: {
+          projectsV2: {
+            nodes: [
+              {
+                id: 'PVT_fixture_2',
+                title: 'Riton Hackathon ID 2026',
+                url: 'https://github.com/orgs/matricateam/projects/1',
+              },
+            ],
+          },
+        },
+        viewer: { projectsV2: { nodes: [] }, organizations: { nodes: [] } },
+      });
+    }
+
+    if (query.includes('ProjectRepos')) {
+      return makeGraphqlResponse({
+        node: {
+          id: 'PVT_fixture_2',
+          repositories: {
+            nodes: [
+              {
+                id: 'R_infra',
+                name: 'matrica-infra',
+                nameWithOwner: 'matricateam/matrica-infra',
+                url: 'https://github.com/matricateam/matrica-infra',
+                pullRequests: { nodes: [] },
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    if (query.includes('ProjectDetails')) {
+      return makeGraphqlResponse({
+        node: {
+          id: 'PVT_fixture_2',
+          title: 'Riton Hackathon ID 2026',
+          url: 'https://github.com/orgs/matricateam/projects/1',
+          items: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [
+              {
+                id: 'PVTI_open_20',
+                createdAt: '2026-03-22T10:00:00Z',
+                updatedAt: '2026-04-02T12:00:00Z',
+                fieldValues: {
+                  nodes: [
+                    {
+                      __typename: 'ProjectV2ItemFieldSingleSelectValue',
+                      name: 'In Progress',
+                      field: { name: 'Status' },
+                    },
+                  ],
+                },
+                content: {
+                  __typename: 'Issue',
+                  id: 'I_open_20',
+                  number: 20,
+                  title: 'Implement telemetry collector',
+                  body: 'Core implementation task',
+                  url: 'https://github.com/matricateam/matrica-infra/issues/20',
+                  state: 'OPEN',
+                  createdAt: '2026-03-22T10:00:00Z',
+                  updatedAt: '2026-04-02T12:00:00Z',
+                  author: { __typename: 'User', login: 'alice', name: 'Alice' },
+                  repository: {
+                    id: 'R_infra',
+                    name: 'matrica-infra',
+                    nameWithOwner: 'matricateam/matrica-infra',
+                    url: 'https://github.com/matricateam/matrica-infra',
+                  },
+                  assignees: { nodes: [] },
+                  labels: { nodes: [] },
+                },
+              },
+              {
+                id: 'PVTI_done_21',
+                createdAt: '2026-03-10T10:00:00Z',
+                updatedAt: '2026-03-12T12:00:00Z',
+                fieldValues: {
+                  nodes: [
+                    {
+                      __typename: 'ProjectV2ItemFieldSingleSelectValue',
+                      name: 'Done',
+                      field: { name: 'Status' },
+                    },
+                  ],
+                },
+                content: {
+                  __typename: 'Issue',
+                  id: 'I_done_21',
+                  number: 21,
+                  title: 'Done issue skipped by detail batch',
+                  body: '',
+                  url: 'https://github.com/matricateam/matrica-infra/issues/21',
+                  state: 'CLOSED',
+                  createdAt: '2026-03-10T10:00:00Z',
+                  updatedAt: '2026-03-12T12:00:00Z',
+                  author: { __typename: 'User', login: 'alice', name: 'Alice' },
+                  repository: {
+                    id: 'R_infra',
+                    name: 'matrica-infra',
+                    nameWithOwner: 'matricateam/matrica-infra',
+                    url: 'https://github.com/matricateam/matrica-infra',
+                  },
+                  assignees: { nodes: [] },
+                  labels: { nodes: [] },
+                },
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    if (query.includes('FetchOpenIssueDetails')) {
+      requestedOpenIssueIds.push(...(body.variables?.ids || []));
+      return makeGraphqlResponse({
+        nodes: [
+          {
+            __typename: 'Issue',
+            id: 'I_open_20',
+            comments: {
+              nodes: [
+                {
+                  body: 'Heads up @bob please review once ready',
+                  createdAt: '2026-04-02T11:00:00Z',
+                  author: { __typename: 'User', login: 'alice', name: 'Alice' },
+                },
+              ],
+            },
+            timelineItems: {
+              nodes: [
+                {
+                  __typename: 'ConnectedEvent',
+                  subject: {
+                    __typename: 'PullRequest',
+                    id: 'PR_connected_77',
+                    number: 77,
+                    title: 'feat: add telemetry collector',
+                    url: 'https://github.com/matricateam/matrica-infra/pull/77',
+                    state: 'OPEN',
+                    isDraft: false,
+                    createdAt: '2026-04-02T10:30:00Z',
+                    updatedAt: '2026-04-02T11:30:00Z',
+                    author: { __typename: 'User', login: 'alice', name: 'Alice' },
+                    repository: {
+                      id: 'R_infra',
+                      name: 'matrica-infra',
+                      nameWithOwner: 'matricateam/matrica-infra',
+                      url: 'https://github.com/matricateam/matrica-infra',
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+
+    if (query.includes('FetchPullRequestsByIds')) {
+      requestedPrIds.push(...(body.variables?.ids || []));
+      return makeGraphqlResponse({
+        nodes: [
+          {
+            __typename: 'PullRequest',
+            id: 'PR_connected_77',
+            number: 77,
+            title: 'feat: add telemetry collector',
+            body: 'Closes #20',
+            url: 'https://github.com/matricateam/matrica-infra/pull/77',
+            state: 'OPEN',
+            isDraft: false,
+            reviewDecision: 'REVIEW_REQUIRED',
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'CLEAN',
+            createdAt: '2026-04-02T10:30:00Z',
+            updatedAt: '2026-04-02T11:30:00Z',
+            author: { __typename: 'User', login: 'alice', name: 'Alice' },
+            repository: {
+              id: 'R_infra',
+              name: 'matrica-infra',
+              nameWithOwner: 'matricateam/matrica-infra',
+              url: 'https://github.com/matricateam/matrica-infra',
+            },
+            assignees: { nodes: [] },
+            labels: { nodes: [] },
+            reviewRequests: { nodes: [] },
+            latestReviews: { nodes: [] },
+            closingIssuesReferences: { nodes: [] },
+            commits: { nodes: [] },
+          },
+        ],
+      });
+    }
+
+    if (query.includes('FetchIssueBlockedBy')) {
+      return makeGraphqlResponse({ nodes: [] });
+    }
+
+    return makeGraphqlResponse({});
+  }) as typeof fetch;
+
+  try {
+    const token = `fixture-sync-open-details-${Date.now()}`;
+    const result = await fetchGitHubProjectStatus(token, 'token', true, 'matricateam');
+
+    assert.deepEqual(requestedOpenIssueIds, ['I_open_20']);
+    assert.deepEqual(requestedPrIds, ['PR_connected_77']);
+    assert.equal(result.enrichmentStatus?.openIssuesIncomplete, false);
+
+    const openIssue = result.items.find((it) => it.number === 20);
+    assert.ok(openIssue);
+    assert.equal(openIssue.linkedPrs.length, 1);
+    assert.equal(openIssue.linkedPrs[0]?.number, 77);
+    assert.equal(openIssue.pendingKind, 'unassigned_review');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

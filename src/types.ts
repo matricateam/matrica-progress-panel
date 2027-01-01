@@ -246,6 +246,7 @@ export interface SyncEnrichmentStatus {
   externalRefsResolved: number;
   externalRefsUnresolved: number;
   externalRefsIncomplete: boolean;
+  openIssuesIncomplete?: boolean;
   blockedByIncomplete?: boolean;
   mentionsIncomplete?: boolean;
 }
