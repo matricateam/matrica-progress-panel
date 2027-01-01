@@ -9,6 +9,7 @@ import type {
   PrReviewSummary,
   ProjectRepo,
   ProjectStatusResponse,
+  SyncEnrichmentStatus,
   TaskPrerequisite,
   TrackedItem,
 } from '../src/types.ts';
@@ -33,6 +34,18 @@ import {
   type RepoMeta,
   type ResolvedExternalRefRecord,
 } from './dependencyResolver.ts';
+import {
+  SNAPSHOT_SCHEMA_VERSION,
+  SyncDeadlineBudget,
+  buildSyncEnrichmentStatus,
+  computeExternalRefTtlMs,
+  hasCurrentSnapshotSchema,
+  isRetryableGitHubError,
+  planExternalRefEnrichment,
+  runWithConcurrencyLimit,
+  type ExternalRefCacheRecord,
+  type ExternalRefLookupTarget,
+} from './syncReliability.ts';
 
 const GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql';
 const TARGET_PROJECT_TITLE = 'Riton Hackathon ID 2026';
@@ -84,27 +97,29 @@ interface ResolvedUserCacheEntry {
   expiresAt: number;
 }
 
-interface ResolvedExternalRefCacheEntry {
-  ref: ResolvedExternalRefRecord | null;
-  expiresAt: number;
-}
+const EXTERNAL_REF_OPEN_TTL_MS = 5 * 60 * 1000;
+const EXTERNAL_REF_TERMINAL_TTL_MS = 60 * 60 * 1000;
+const EXTERNAL_REF_NEGATIVE_TTL_MS = 2 * 60 * 1000;
+const MAX_EXTERNAL_REF_CACHE_ENTRIES = 400;
 
-const EXTERNAL_REF_TTL_MS = 5 * 60 * 1000;
-const MAX_EXTERNAL_REF_CACHE_ENTRIES = 300;
+const CORE_REQUEST_TIMEOUT_MS = 14_000;
+const OPTIONAL_BLOCKED_BY_BUDGET_MS = 4_500;
+const OPTIONAL_MENTIONS_BUDGET_MS = 3_000;
+const OPTIONAL_EXTERNAL_REFS_BUDGET_MS = 5_000;
 
 const globalCache = globalThis as typeof globalThis & {
   __githubProjectCache?: Map<string, CacheEntry>;
   __githubProjectDiscoveryCache?: Map<string, ProjectCacheEntry>;
   __githubProjectInFlightV2?: Map<string, InFlightEntry>;
   __githubUserResolutionCache?: Map<string, ResolvedUserCacheEntry>;
-  __githubExternalRefCache?: Map<string, ResolvedExternalRefCacheEntry>;
+  __githubExternalRefCacheV2?: Map<string, ExternalRefCacheRecord>;
   __githubBlockedByCache?: Map<string, BlockedByCacheEntry>;
 };
 const responseCache = (globalCache.__githubProjectCache ??= new Map());
 const projectDiscoveryCache = (globalCache.__githubProjectDiscoveryCache ??= new Map());
 const inFlightRequests = (globalCache.__githubProjectInFlightV2 ??= new Map());
 const userResolutionCache = (globalCache.__githubUserResolutionCache ??= new Map());
-const externalRefCache = (globalCache.__githubExternalRefCache ??= new Map());
+const externalRefCache = (globalCache.__githubExternalRefCacheV2 ??= new Map());
 const blockedByCache = (globalCache.__githubBlockedByCache ??= new Map());
 
 export class GitHubProjectError extends Error {
@@ -628,171 +643,258 @@ function buildRateLimitMessage(resetAt: string | null): string {
   return 'سقف درخواست‌های API گیتهاب پر شده است. چند دقیقه بعد دوباره تلاش کنید.';
 }
 
+interface GitHubGraphQLOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  budget?: SyncDeadlineBudget;
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function githubGraphQL<T>(
   token: string,
   query: string,
   variables: Record<string, unknown>,
   tracker?: RateLimitTracker,
   externalSignal?: AbortSignal,
+  options?: GitHubGraphQLOptions,
 ): Promise<T> {
-  if (externalSignal?.aborted) {
-    throw new GitHubProjectError(
-      'API_ERROR',
-      'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
-      504,
-    );
-  }
+  const preferredTimeoutMs = options?.timeoutMs ?? CORE_REQUEST_TIMEOUT_MS;
+  const maxRetries = options?.maxRetries ?? 1;
+  const budget = options?.budget;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 18_000);
-  const onExternalAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
-  let response: Response;
-  let rawText: string;
-  try {
-    response = await fetch(GITHUB_GRAPHQL_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'riton-hackathon-pending-dashboard',
-      },
-      body: JSON.stringify({ query, variables }),
-      signal: controller.signal,
-    });
-    // Also read body under the same timeout guard so stalled streams cannot hang indefinitely
-    rawText = await response.text();
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (externalSignal?.aborted) {
       throw new GitHubProjectError(
         'API_ERROR',
         'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
         504,
       );
     }
-    throw new GitHubProjectError(
-      'API_ERROR',
-      'خطا در برقراری ارتباط با سرور گیتهاب.',
-      502,
-    );
-  } finally {
-    clearTimeout(timeoutId);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
-  }
 
-  const limitHeader = response.headers.get('x-ratelimit-limit');
-  const remainingHeader = response.headers.get('x-ratelimit-remaining');
-  const usedHeader = response.headers.get('x-ratelimit-used');
-  const retryAfterIso = parseRetryAfterIso(response.headers.get('retry-after'));
-  const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset')) || retryAfterIso;
-  if (tracker) {
-    if (limitHeader !== null) {
-      const parsedLimit = Number(limitHeader);
-      if (Number.isFinite(parsedLimit)) tracker.limit = parsedLimit;
-    }
-    if (remainingHeader !== null) {
-      const parsedRemaining = Number(remainingHeader);
-      if (Number.isFinite(parsedRemaining)) {
-        tracker.remaining =
-          tracker.remaining === null ? parsedRemaining : Math.min(tracker.remaining, parsedRemaining);
+    const effectiveTimeoutMs = budget
+      ? Math.max(1_500, budget.clampTimeoutMs(preferredTimeoutMs, 400))
+      : preferredTimeoutMs;
+
+    const controller = new AbortController();
+    let perRequestTimedOut = false;
+    const timeoutId = setTimeout(() => {
+      perRequestTimedOut = true;
+      controller.abort();
+    }, effectiveTimeoutMs);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    let response: Response;
+    let rawText: string;
+    try {
+      response = await fetch(GITHUB_GRAPHQL_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'riton-hackathon-pending-dashboard',
+        },
+        body: JSON.stringify({ query, variables }),
+        signal: controller.signal,
+      });
+      // Also read body under the same timeout guard so stalled streams cannot hang indefinitely
+      rawText = await response.text();
+    } catch (err) {
+      const isAbortErr = err instanceof Error && err.name === 'AbortError';
+      const parentAborted = Boolean(externalSignal?.aborted);
+      const canRetry =
+        attempt < maxRetries &&
+        (!budget || budget.hasAtLeast(6_000)) &&
+        isRetryableGitHubError({
+          isNetworkError: !isAbortErr,
+          isPerRequestTimeout: isAbortErr && perRequestTimedOut && !parentAborted,
+          parentSignalAborted: parentAborted,
+        });
+
+      if (canRetry) {
+        try {
+          await waitWithAbort(350 * (attempt + 1), externalSignal);
+          continue;
+        } catch {
+          // Aborted during backoff -> fall through and throw timeout error
+        }
       }
-    }
-    if (usedHeader !== null) {
-      const parsedUsed = Number(usedHeader);
-      if (Number.isFinite(parsedUsed)) {
-        tracker.used = tracker.used === null ? parsedUsed : Math.max(tracker.used, parsedUsed);
+
+      if (isAbortErr) {
+        throw new GitHubProjectError(
+          'API_ERROR',
+          'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
+          504,
+        );
       }
+      throw new GitHubProjectError(
+        'API_ERROR',
+        'خطا در برقراری ارتباط با سرور گیتهاب.',
+        502,
+      );
+    } finally {
+      clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
-    if (resetAt) tracker.resetAt = resetAt;
-  }
 
-  if (response.status === 401) {
-    throw new GitHubProjectError(
-      'UNAUTHORIZED',
-      'توکن یا نشست گیتهاب معتبر نیست یا منقضی شده است.',
-      401,
-    );
-  }
+    const limitHeader = response.headers.get('x-ratelimit-limit');
+    const remainingHeader = response.headers.get('x-ratelimit-remaining');
+    const usedHeader = response.headers.get('x-ratelimit-used');
+    const retryAfterIso = parseRetryAfterIso(response.headers.get('retry-after'));
+    const resetAt = parseResetAtHeader(response.headers.get('x-ratelimit-reset')) || retryAfterIso;
+    if (tracker) {
+      if (limitHeader !== null) {
+        const parsedLimit = Number(limitHeader);
+        if (Number.isFinite(parsedLimit)) tracker.limit = parsedLimit;
+      }
+      if (remainingHeader !== null) {
+        const parsedRemaining = Number(remainingHeader);
+        if (Number.isFinite(parsedRemaining)) {
+          tracker.remaining =
+            tracker.remaining === null ? parsedRemaining : Math.min(tracker.remaining, parsedRemaining);
+        }
+      }
+      if (usedHeader !== null) {
+        const parsedUsed = Number(usedHeader);
+        if (Number.isFinite(parsedUsed)) {
+          tracker.used = tracker.used === null ? parsedUsed : Math.max(tracker.used, parsedUsed);
+        }
+      }
+      if (resetAt) tracker.resetAt = resetAt;
+    }
 
-  const isSecondaryRateLimit =
-    response.status === 403 &&
-    (Boolean(retryAfterIso) || /rate\s*limit|abuse/i.test(rawText));
+    if (response.status === 401) {
+      throw new GitHubProjectError(
+        'UNAUTHORIZED',
+        'توکن یا نشست گیتهاب معتبر نیست یا منقضی شده است.',
+        401,
+      );
+    }
 
-  if (
-    response.status === 429 ||
-    (response.status === 403 && remainingHeader === '0') ||
-    isSecondaryRateLimit
-  ) {
-    const effectiveResetAt =
-      retryAfterIso || resetAt || new Date(Date.now() + 60_000).toISOString();
-    throw new GitHubProjectError(
-      'RATE_LIMITED',
-      buildRateLimitMessage(effectiveResetAt),
-      429,
-      effectiveResetAt,
-    );
-  }
+    const isSecondaryRateLimit =
+      response.status === 403 &&
+      (Boolean(retryAfterIso) || /rate\s*limit|abuse/i.test(rawText));
 
-  if (response.status === 403) {
-    throw new GitHubProjectError(
-      'FORBIDDEN',
-      'دسترسی کافی برای خواندن پروژه گیتهاب وجود ندارد. مطمئن شوید دسترسی read:project و repo فعال است.',
-      403,
-    );
-  }
+    if (
+      response.status === 429 ||
+      (response.status === 403 && remainingHeader === '0') ||
+      isSecondaryRateLimit
+    ) {
+      const effectiveResetAt =
+        retryAfterIso || resetAt || new Date(Date.now() + 60_000).toISOString();
+      throw new GitHubProjectError(
+        'RATE_LIMITED',
+        buildRateLimitMessage(effectiveResetAt),
+        429,
+        effectiveResetAt,
+      );
+    }
 
-  let payload: {
-    data?: T;
-    errors?: Array<{ message: string; type?: string }>;
-  };
-  try {
-    payload = JSON.parse(rawText) as {
-      data?: T;
-      errors?: Array<{ message: string; type?: string }>;
-    };
-  } catch {
-    throw new GitHubProjectError(
-      'API_ERROR',
-      `پاسخ نامعتبر از سرور گیتهاب دریافت شد (کد ${response.status}).`,
-      response.status >= 500 ? response.status : 502,
-    );
-  }
-
-  const rateLimitedError = payload.errors?.find(
-    (err) => err.type === 'RATE_LIMITED' || /rate limit/i.test(err.message || ''),
-  );
-  if (rateLimitedError) {
-    throw new GitHubProjectError(
-      'RATE_LIMITED',
-      buildRateLimitMessage(resetAt),
-      429,
-      resetAt || undefined,
-    );
-  }
-
-  if (!response.ok) {
-    throw new GitHubProjectError(
-      'API_ERROR',
-      payload.errors?.[0]?.message || `خطا در ارتباط با گیتهاب (کد ${response.status})`,
-      response.status >= 500 ? 500 : response.status,
-    );
-  }
-
-  if (!payload.data && payload.errors?.length) {
-    const firstMsg = payload.errors[0].message;
-    if (/INSUFFICIENT_SCOPES|read:project/i.test(firstMsg)) {
+    if (response.status === 403) {
       throw new GitHubProjectError(
         'FORBIDDEN',
-        'توکن گیتهاب فاقد دسترسی read:project است. لطفاً دسترسی Projects (Read) را فعال کنید.',
+        'دسترسی کافی برای خواندن پروژه گیتهاب وجود ندارد. مطمئن شوید دسترسی read:project و repo فعال است.',
         403,
       );
     }
-    throw new GitHubProjectError('API_ERROR', firstMsg, 500);
+
+    if (
+      (response.status === 502 || response.status === 503 || response.status === 504) &&
+      attempt < maxRetries &&
+      (!budget || budget.hasAtLeast(6_000)) &&
+      isRetryableGitHubError({
+        httpStatus: response.status,
+        parentSignalAborted: Boolean(externalSignal?.aborted),
+      })
+    ) {
+      try {
+        await waitWithAbort(350 * (attempt + 1), externalSignal);
+        continue;
+      } catch {
+        throw new GitHubProjectError(
+          'API_ERROR',
+          'پاسخ گیتهاب بیش از حد طول کشید. لطفاً دوباره تلاش کنید.',
+          504,
+        );
+      }
+    }
+
+    let payload: {
+      data?: T;
+      errors?: Array<{ message: string; type?: string }>;
+    };
+    try {
+      payload = JSON.parse(rawText) as {
+        data?: T;
+        errors?: Array<{ message: string; type?: string }>;
+      };
+    } catch {
+      throw new GitHubProjectError(
+        'API_ERROR',
+        `پاسخ نامعتبر از سرور گیتهاب دریافت شد (کد ${response.status}).`,
+        response.status >= 500 ? response.status : 502,
+      );
+    }
+
+    const rateLimitedError = payload.errors?.find(
+      (err) => err.type === 'RATE_LIMITED' || /rate limit/i.test(err.message || ''),
+    );
+    if (rateLimitedError) {
+      throw new GitHubProjectError(
+        'RATE_LIMITED',
+        buildRateLimitMessage(resetAt),
+        429,
+        resetAt || undefined,
+      );
+    }
+
+    if (!response.ok) {
+      throw new GitHubProjectError(
+        'API_ERROR',
+        payload.errors?.[0]?.message || `خطا در ارتباط با گیتهاب (کد ${response.status})`,
+        response.status >= 500 ? 500 : response.status,
+      );
+    }
+
+    if (!payload.data && payload.errors?.length) {
+      const firstMsg = payload.errors[0].message;
+      if (/INSUFFICIENT_SCOPES|read:project/i.test(firstMsg)) {
+        throw new GitHubProjectError(
+          'FORBIDDEN',
+          'توکن گیتهاب فاقد دسترسی read:project است. لطفاً دسترسی Projects (Read) را فعال کنید.',
+          403,
+        );
+      }
+      throw new GitHubProjectError('API_ERROR', firstMsg, 500);
+    }
+
+    return payload.data as T;
   }
 
-  return payload.data as T;
+  throw new GitHubProjectError(
+    'API_ERROR',
+    'خطا در برقراری ارتباط با سرور گیتهاب.',
+    502,
+  );
 }
 
 const DISCOVER_PROJECTS_QUERY = `
@@ -875,6 +977,7 @@ async function findTargetProject(
   ownerLoginOverride?: string,
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
+  budget?: SyncDeadlineBudget,
 ): Promise<RawProjectSummary> {
   const now = Date.now();
   const cachedProject = projectDiscoveryCache.get(cacheKey);
@@ -892,6 +995,7 @@ async function findTargetProject(
     { ownerLogin, searchQuery: TARGET_PROJECT_TITLE },
     tracker,
     signal,
+    { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
   );
   const match = pickMatchingProject(filteredData);
   if (match) {
@@ -908,6 +1012,7 @@ async function findTargetProject(
     { ownerLogin, searchQuery: null },
     tracker,
     signal,
+    { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
   );
   const fallbackMatch = pickMatchingProject(unfilteredData);
   if (fallbackMatch) {
@@ -1182,16 +1287,12 @@ query ProjectFingerprint($projectId: ID!, $cursor: String, $includeRepos: Boolea
 }
 `;
 
-const PROJECT_DETAILS_QUERY = `
-${PR_STUB_FRAGMENT}
-${TIMELINE_PR_STUB_FRAGMENT}
-query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) {
+const PROJECT_REPOS_QUERY = `
+query ProjectRepos($projectId: ID!) {
   node(id: $projectId) {
     ... on ProjectV2 {
       id
-      title
-      url
-      repositories(first: 30) @include(if: $includeRepos) {
+      repositories(first: 30) {
         nodes {
           id
           name
@@ -1209,7 +1310,21 @@ query ProjectDetails($projectId: ID!, $cursor: String, $includeRepos: Boolean!) 
           }
         }
       }
-      items(first: 50, after: $cursor) {
+    }
+  }
+}
+`;
+
+const PROJECT_DETAILS_QUERY = `
+${PR_STUB_FRAGMENT}
+${TIMELINE_PR_STUB_FRAGMENT}
+query ProjectDetails($projectId: ID!, $cursor: String) {
+  node(id: $projectId) {
+    ... on ProjectV2 {
+      id
+      title
+      url
+      items(first: 40, after: $cursor) {
         pageInfo {
           hasNextPage
           endCursor
@@ -2371,20 +2486,37 @@ async function fetchFullPullRequestsByIds(
   ids: string[],
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
+  budget?: SyncDeadlineBudget,
 ): Promise<Map<string, RawPrNode>> {
   const result = new Map<string, RawPrNode>();
   const uniqueIds = Array.from(new Set(ids)).filter(Boolean);
-  const BATCH_SIZE = 25;
+  if (uniqueIds.length === 0) return result;
 
+  // Smaller PR batches (15 vs 25) with bounded concurrency (3) keep each GraphQL
+  // payload lightweight while eliminating the sequential batch waterfall.
+  const BATCH_SIZE = 15;
+  const batches: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
-    const batch = uniqueIds.slice(i, i + BATCH_SIZE);
-    const data = await githubGraphQL<PullRequestsByIdsData>(
-      token,
-      FETCH_PRS_BY_IDS_QUERY,
-      { ids: batch },
-      tracker,
-      signal,
-    );
+    batches.push(uniqueIds.slice(i, i + BATCH_SIZE));
+  }
+
+  const batchResults = await runWithConcurrencyLimit(
+    batches,
+    3,
+    (batch) =>
+      githubGraphQL<PullRequestsByIdsData>(
+        token,
+        FETCH_PRS_BY_IDS_QUERY,
+        { ids: batch },
+        tracker,
+        signal,
+        { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
+      ),
+    signal,
+  );
+
+  for (const data of batchResults) {
+    if (!data) continue;
     for (const node of data.nodes || []) {
       if (node && node.id && node.__typename === 'PullRequest') {
         result.set(node.id, node);
@@ -2401,7 +2533,8 @@ async function resolveUnknownMentionedUsers(
   knownUsersByLogin: Map<string, PersonInfo>,
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
-): Promise<void> {
+  budget?: SyncDeadlineBudget,
+): Promise<{ incomplete: boolean }> {
   const now = Date.now();
   const toQuery: string[] = [];
 
@@ -2419,7 +2552,20 @@ async function resolveUnknownMentionedUsers(
     if (toQuery.length >= 25) break;
   }
 
-  if (toQuery.length === 0) return;
+  if (toQuery.length === 0) return { incomplete: false };
+
+  if (tracker?.remaining !== null && tracker?.remaining !== undefined && tracker.remaining < 120) {
+    return { incomplete: true };
+  }
+
+  const scoped = budget
+    ? budget.createScopedController(signal, OPTIONAL_MENTIONS_BUDGET_MS, 4_500)
+    : null;
+
+  if (scoped && scoped.effectiveBudgetMs < 1_200) {
+    scoped.cleanup();
+    return { incomplete: true };
+  }
 
   const varDefs = toQuery.map((_, idx) => `$u${idx}: String!`).join(', ');
   const fields = toQuery
@@ -2437,7 +2583,8 @@ async function resolveUnknownMentionedUsers(
       query,
       variables,
       tracker,
-      signal,
+      scoped ? scoped.controller.signal : signal,
+      { timeoutMs: OPTIONAL_MENTIONS_BUDGET_MS, maxRetries: 0 },
     );
     const expiresAt = Date.now() + USER_RESOLUTION_TTL_MS;
     for (let idx = 0; idx < toQuery.length; idx += 1) {
@@ -2453,8 +2600,12 @@ async function resolveUnknownMentionedUsers(
         knownUsersByLogin.set(login, person);
       }
     }
+    return { incomplete: false };
   } catch {
-    // Gracefully skip unknown mention resolution on transient GraphQL errors
+    // Optional enrichment: never fail core sync on timeout or transient error
+    return { incomplete: true };
+  } finally {
+    scoped?.cleanup();
   }
 }
 
@@ -2503,102 +2654,192 @@ async function fetchNativeBlockedBy(
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
   forceRefresh = false,
-): Promise<Map<string, RawBlockedByIssueNode[]>> {
+  budget?: SyncDeadlineBudget,
+): Promise<{ map: Map<string, RawBlockedByIssueNode[]>; incomplete: boolean }> {
   const result = new Map<string, RawBlockedByIssueNode[]>();
   const uniqueIds = Array.from(new Set(issueIds)).filter(Boolean);
-  if (uniqueIds.length === 0) return result;
+  if (uniqueIds.length === 0) return { map: result, incomplete: false };
 
   const now = Date.now();
   const cached = blockedByCache.get(cacheKey);
   if (cached && cached.expiresAt > now && (!forceRefresh || cached.unsupported)) {
-    return cached.map;
+    return { map: cached.map, incomplete: false };
+  }
+
+  if (tracker?.remaining !== null && tracker?.remaining !== undefined && tracker.remaining < 150) {
+    return { map: cached?.map ?? result, incomplete: true };
+  }
+
+  const scoped = budget
+    ? budget.createScopedController(signal, OPTIONAL_BLOCKED_BY_BUDGET_MS, 6_000)
+    : null;
+
+  if (scoped && scoped.effectiveBudgetMs < 1_500) {
+    scoped.cleanup();
+    return { map: cached?.map ?? result, incomplete: true };
   }
 
   const BATCH_SIZE = 25;
-  let schemaUnsupported = false;
+  const batches: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += BATCH_SIZE) {
-    const batch = uniqueIds.slice(i, i + BATCH_SIZE);
-    try {
-      const data = await githubGraphQL<{
-        nodes?: Array<{
-          __typename?: string;
-          id?: string;
-          blockedBy?: { nodes?: Array<RawBlockedByIssueNode | null> | null } | null;
-        } | null> | null;
-      }>(token, FETCH_NATIVE_BLOCKED_BY_QUERY, { ids: batch }, tracker, signal);
+    batches.push(uniqueIds.slice(i, i + BATCH_SIZE));
+  }
 
-      for (const node of data.nodes || []) {
-        if (!node || node.__typename !== 'Issue' || !node.id) continue;
-        const blockers = (node.blockedBy?.nodes || []).filter(
-          (b): b is RawBlockedByIssueNode => Boolean(b?.id && typeof b.number === 'number'),
-        );
-        if (blockers.length > 0) {
-          result.set(node.id, blockers);
+  let schemaUnsupported = false;
+  let failedBatches = 0;
+  let completedBatches = 0;
+  const effectiveSignal = scoped ? scoped.controller.signal : signal;
+
+  try {
+    await runWithConcurrencyLimit(
+      batches,
+      2,
+      async (batch) => {
+        if (schemaUnsupported || effectiveSignal?.aborted) {
+          failedBatches += 1;
+          return;
         }
-      }
-    } catch (err) {
-      if (err instanceof GitHubProjectError && /blockedBy|Field .* doesn't exist/i.test(err.message)) {
-        schemaUnsupported = true;
-      }
-      break;
+        try {
+          const data = await githubGraphQL<{
+            nodes?: Array<{
+              __typename?: string;
+              id?: string;
+              blockedBy?: { nodes?: Array<RawBlockedByIssueNode | null> | null } | null;
+            } | null> | null;
+          }>(
+            token,
+            FETCH_NATIVE_BLOCKED_BY_QUERY,
+            { ids: batch },
+            tracker,
+            effectiveSignal,
+            { timeoutMs: OPTIONAL_BLOCKED_BY_BUDGET_MS, maxRetries: 0 },
+          );
+
+          for (const node of data.nodes || []) {
+            if (!node || node.__typename !== 'Issue' || !node.id) continue;
+            const blockers = (node.blockedBy?.nodes || []).filter(
+              (b): b is RawBlockedByIssueNode => Boolean(b?.id && typeof b.number === 'number'),
+            );
+            if (blockers.length > 0) {
+              result.set(node.id, blockers);
+            }
+          }
+          completedBatches += 1;
+        } catch (err) {
+          if (err instanceof GitHubProjectError && /blockedBy|Field .* doesn't exist/i.test(err.message)) {
+            schemaUnsupported = true;
+          } else {
+            failedBatches += 1;
+          }
+        }
+      },
+      effectiveSignal,
+    );
+  } finally {
+    scoped?.cleanup();
+  }
+
+  const incomplete = !schemaUnsupported && (failedBatches > 0 || completedBatches < batches.length);
+
+  if (schemaUnsupported || !incomplete) {
+    if (blockedByCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = blockedByCache.keys().next().value;
+      if (oldestKey) blockedByCache.delete(oldestKey);
     }
+    blockedByCache.set(cacheKey, {
+      map: result,
+      expiresAt:
+        Date.now() + (schemaUnsupported ? BLOCKED_BY_UNSUPPORTED_TTL_MS : BLOCKED_BY_CACHE_TTL_MS),
+      unsupported: schemaUnsupported,
+    });
+  } else if (completedBatches === 0 && cached) {
+    return { map: cached.map, incomplete: true };
   }
 
-  if (blockedByCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = blockedByCache.keys().next().value;
-    if (oldestKey) blockedByCache.delete(oldestKey);
-  }
-  blockedByCache.set(cacheKey, {
-    map: result,
-    expiresAt:
-      Date.now() + (schemaUnsupported ? BLOCKED_BY_UNSUPPORTED_TTL_MS : BLOCKED_BY_CACHE_TTL_MS),
-    unsupported: schemaUnsupported,
-  });
-
-  return result;
+  return { map: result, incomplete };
 }
 
 async function resolveExternalRefs(
   token: string,
-  targets: Array<{ owner: string; repoName: string; number: number }>,
+  targets: ExternalRefLookupTarget[],
   tracker?: RateLimitTracker,
   signal?: AbortSignal,
   forceRefresh = false,
-): Promise<Map<string, ResolvedExternalRefRecord>> {
-  const resolvedMap = new Map<string, ResolvedExternalRefRecord>();
+  budget?: SyncDeadlineBudget,
+): Promise<{ resolvedMap: Map<string, ResolvedExternalRefRecord>; status: SyncEnrichmentStatus }> {
   const now = Date.now();
-  const toQuery: Array<{ key: string; owner: string; repoName: string; number: number }> = [];
-  const seenKeys = new Set<string>();
-  const MAX_EXTERNAL_LOOKUPS = 100;
-  const BATCH_SIZE = 25;
+  const plan = planExternalRefEnrichment(targets, externalRefCache, {
+    now,
+    forceRefresh,
+    maxUncachedLookups: 48,
+    forceRefreshFreshnessMs: 60_000,
+    remainingBudgetMs: budget ? budget.remainingMs(now) : undefined,
+    minBudgetToQueryMs: 4_500,
+    rateLimitRemaining: tracker?.remaining ?? null,
+    minRateLimitRemaining: 150,
+  });
 
-  for (const t of targets) {
-    const owner = t.owner.trim();
-    const repoName = t.repoName.trim();
-    if (!owner || !repoName || !Number.isFinite(t.number) || t.number <= 0) continue;
-    const key = `${owner.toLowerCase()}/${repoName.toLowerCase()}#${t.number}`;
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
+  const resolvedMap = new Map<string, ResolvedExternalRefRecord>(plan.cachedResolved);
 
-    const cached = externalRefCache.get(key);
-    if (!forceRefresh && cached && cached.expiresAt > now) {
-      if (cached.ref) resolvedMap.set(key, cached.ref);
-      continue;
-    }
-    toQuery.push({ key, owner, repoName, number: t.number });
-    if (toQuery.length >= MAX_EXTERNAL_LOOKUPS) break;
+  if (plan.toQuery.length === 0) {
+    return {
+      resolvedMap,
+      status: buildSyncEnrichmentStatus({
+        totalUniqueTargets: plan.totalUniqueTargets,
+        resolvedCount: resolvedMap.size,
+        deferredCount: plan.deferredCount,
+        failedOrTimedOutQueries: 0,
+        skippedForBudgetOrRateLimit: plan.skippedForBudgetOrRateLimit,
+      }),
+    };
   }
 
-  if (toQuery.length === 0) return resolvedMap;
+  const scoped = budget
+    ? budget.createScopedController(signal, OPTIONAL_EXTERNAL_REFS_BUDGET_MS, 2_500)
+    : null;
 
-  for (let start = 0; start < toQuery.length; start += BATCH_SIZE) {
-    const batch = toQuery.slice(start, start + BATCH_SIZE);
-    const varDefs = batch
-      .map((_, idx) => `$o${idx}: String!, $r${idx}: String!, $n${idx}: Int!`)
-      .join(', ');
-    const fields = batch
-      .map(
-        (_, idx) => `q${idx}: repository(owner: $o${idx}, name: $r${idx}) {
+  if (scoped && scoped.effectiveBudgetMs < 1_500) {
+    scoped.cleanup();
+    return {
+      resolvedMap,
+      status: buildSyncEnrichmentStatus({
+        totalUniqueTargets: plan.totalUniqueTargets,
+        resolvedCount: resolvedMap.size,
+        deferredCount: plan.deferredCount + plan.toQuery.length,
+        failedOrTimedOutQueries: 0,
+        skippedForBudgetOrRateLimit: true,
+      }),
+    };
+  }
+
+  // Smaller batches (12 vs 25) with bounded concurrency (2) avoid heavy multi-repo
+  // GraphQL stalls while strictly respecting the dedicated optional enrichment deadline.
+  const BATCH_SIZE = 12;
+  const batches: Array<typeof plan.toQuery> = [];
+  for (let start = 0; start < plan.toQuery.length; start += BATCH_SIZE) {
+    batches.push(plan.toQuery.slice(start, start + BATCH_SIZE));
+  }
+
+  let failedOrTimedOutQueries = 0;
+  let processedQueries = 0;
+  const effectiveSignal = scoped ? scoped.controller.signal : signal;
+
+  try {
+    await runWithConcurrencyLimit(
+      batches,
+      2,
+      async (batch) => {
+        if (effectiveSignal?.aborted) {
+          failedOrTimedOutQueries += batch.length;
+          return;
+        }
+
+        const varDefs = batch
+          .map((_, idx) => `$o${idx}: String!, $r${idx}: String!, $n${idx}: Int!`)
+          .join(', ');
+        const fields = batch
+          .map(
+            (_, idx) => `q${idx}: repository(owner: $o${idx}, name: $r${idx}) {
     name
     nameWithOwner
     issueOrPullRequest(number: $n${idx}) {
@@ -2607,78 +2848,106 @@ async function resolveExternalRefs(
       ... on PullRequest { id number title url state }
     }
   }`,
-      )
-      .join('\n  ');
-    const query = `query ResolveExternalPrereqRefs(${varDefs}) {\n  ${fields}\n}`;
-    const variables: Record<string, string | number> = {};
-    batch.forEach((entry, idx) => {
-      variables[`o${idx}`] = entry.owner;
-      variables[`r${idx}`] = entry.repoName;
-      variables[`n${idx}`] = entry.number;
-    });
+          )
+          .join('\n  ');
+        const query = `query ResolveExternalPrereqRefs(${varDefs}) {\n  ${fields}\n}`;
+        const variables: Record<string, string | number> = {};
+        batch.forEach((entry, idx) => {
+          variables[`o${idx}`] = entry.owner;
+          variables[`r${idx}`] = entry.repoName;
+          variables[`n${idx}`] = entry.number;
+        });
 
-    try {
-      const data = await githubGraphQL<
-        Record<
-          string,
-          | {
-              name?: string;
-              nameWithOwner?: string;
-              issueOrPullRequest?: {
-                __typename?: string;
-                id?: string;
-                number?: number;
-                title?: string;
-                url?: string | null;
-                state?: 'OPEN' | 'CLOSED' | 'MERGED';
-              } | null;
+        try {
+          const data = await githubGraphQL<
+            Record<
+              string,
+              | {
+                  name?: string;
+                  nameWithOwner?: string;
+                  issueOrPullRequest?: {
+                    __typename?: string;
+                    id?: string;
+                    number?: number;
+                    title?: string;
+                    url?: string | null;
+                    state?: 'OPEN' | 'CLOSED' | 'MERGED';
+                  } | null;
+                }
+              | null
+              | undefined
+            >
+          >(token, query, variables, tracker, effectiveSignal, {
+            timeoutMs: Math.min(4_000, scoped ? scoped.effectiveBudgetMs : OPTIONAL_EXTERNAL_REFS_BUDGET_MS),
+            maxRetries: 0,
+          });
+
+          const fetchedAtMs = Date.now();
+          for (let idx = 0; idx < batch.length; idx += 1) {
+            const entry = batch[idx];
+            const repoRes = data?.[`q${idx}`];
+            const node = repoRes?.issueOrPullRequest;
+            let resolved: ResolvedExternalRefRecord | null = null;
+            if (
+              node &&
+              node.id &&
+              typeof node.number === 'number' &&
+              node.title &&
+              (node.__typename === 'Issue' || node.__typename === 'PullRequest')
+            ) {
+              const nameWithOwner = repoRes?.nameWithOwner || `${entry.owner}/${entry.repoName}`;
+              const sanitizedUrl = sanitizeHttpsUrl(node.url);
+              resolved = {
+                id: node.id,
+                kind: node.__typename === 'PullRequest' ? 'pull_request' : 'issue',
+                number: node.number,
+                title: node.title,
+                url: sanitizedUrl,
+                state: node.state || 'OPEN',
+                owner: extractOwnerFromNameWithOwner(nameWithOwner, sanitizedUrl) || entry.owner,
+                repoName: repoRes?.name || entry.repoName,
+                nameWithOwner,
+              };
             }
-          | null
-          | undefined
-        >
-      >(token, query, variables, tracker, signal);
-
-      const expiresAt = Date.now() + EXTERNAL_REF_TTL_MS;
-      for (let idx = 0; idx < batch.length; idx += 1) {
-        const entry = batch[idx];
-        const repoRes = data?.[`q${idx}`];
-        const node = repoRes?.issueOrPullRequest;
-        let resolved: ResolvedExternalRefRecord | null = null;
-        if (
-          node &&
-          node.id &&
-          typeof node.number === 'number' &&
-          node.title &&
-          (node.__typename === 'Issue' || node.__typename === 'PullRequest')
-        ) {
-          const nameWithOwner = repoRes?.nameWithOwner || `${entry.owner}/${entry.repoName}`;
-          const sanitizedUrl = sanitizeHttpsUrl(node.url);
-          resolved = {
-            id: node.id,
-            kind: node.__typename === 'PullRequest' ? 'pull_request' : 'issue',
-            number: node.number,
-            title: node.title,
-            url: sanitizedUrl,
-            state: node.state || 'OPEN',
-            owner: extractOwnerFromNameWithOwner(nameWithOwner, sanitizedUrl) || entry.owner,
-            repoName: repoRes?.name || entry.repoName,
-            nameWithOwner,
-          };
+            const ttlMs = computeExternalRefTtlMs(resolved, {
+              openTtlMs: EXTERNAL_REF_OPEN_TTL_MS,
+              terminalTtlMs: EXTERNAL_REF_TERMINAL_TTL_MS,
+              negativeTtlMs: EXTERNAL_REF_NEGATIVE_TTL_MS,
+            });
+            if (externalRefCache.size >= MAX_EXTERNAL_REF_CACHE_ENTRIES) {
+              const oldestKey = externalRefCache.keys().next().value;
+              if (oldestKey) externalRefCache.delete(oldestKey);
+            }
+            externalRefCache.set(entry.key, {
+              ref: resolved,
+              fetchedAtMs,
+              expiresAt: fetchedAtMs + ttlMs,
+            });
+            if (resolved) resolvedMap.set(entry.key, resolved);
+          }
+          processedQueries += batch.length;
+        } catch {
+          // Optional enrichment: preserve any other batches and keep failed refs as 'unknown'
+          failedOrTimedOutQueries += batch.length;
         }
-        if (externalRefCache.size >= MAX_EXTERNAL_REF_CACHE_ENTRIES) {
-          const oldestKey = externalRefCache.keys().next().value;
-          if (oldestKey) externalRefCache.delete(oldestKey);
-        }
-        externalRefCache.set(entry.key, { ref: resolved, expiresAt });
-        if (resolved) resolvedMap.set(entry.key, resolved);
-      }
-    } catch {
-      // Gracefully skip remaining external ref batches on GraphQL errors
-      break;
-    }
+      },
+      effectiveSignal,
+    );
+  } finally {
+    scoped?.cleanup();
   }
 
-  return resolvedMap;
+  const unscheduledQueries = Math.max(0, plan.toQuery.length - processedQueries - failedOrTimedOutQueries);
+  return {
+    resolvedMap,
+    status: buildSyncEnrichmentStatus({
+      totalUniqueTargets: plan.totalUniqueTargets,
+      resolvedCount: resolvedMap.size,
+      deferredCount: plan.deferredCount + unscheduledQueries,
+      failedOrTimedOutQueries,
+      skippedForBudgetOrRateLimit: false,
+    }),
+  };
 }
 
 const DEFAULT_BASE_BRANCHES = new Set([
@@ -2871,6 +3140,7 @@ async function fetchLightweightProjectFingerprint(
   cacheKey: string,
   ownerLoginOverride?: string,
   signal?: AbortSignal,
+  budget?: SyncDeadlineBudget,
 ): Promise<{ fingerprint: string; tracker: RateLimitTracker } | null> {
   const tracker: RateLimitTracker = { limit: null, remaining: null, used: null, resetAt: null };
   const targetProject = await findTargetProject(
@@ -2879,6 +3149,7 @@ async function fetchLightweightProjectFingerprint(
     ownerLoginOverride,
     tracker,
     signal,
+    budget,
   );
 
   const itemEntries: string[] = [];
@@ -2893,6 +3164,7 @@ async function fetchLightweightProjectFingerprint(
       { projectId: targetProject.id, cursor, includeRepos: pages === 0 },
       tracker,
       signal,
+      { timeoutMs: 10_000, maxRetries: 1, budget },
     );
     const projectNode = page.node;
     if (!projectNode) return null;
@@ -2930,6 +3202,7 @@ async function fetchGitHubProjectStatusUncached(
   ownerLoginOverride?: string,
   signal?: AbortSignal,
   forceRefresh = false,
+  budget: SyncDeadlineBudget = new SyncDeadlineBudget(OVERALL_SYNC_TIMEOUT_MS),
 ): Promise<{ result: ProjectStatusResponse; tracker: RateLimitTracker; fingerprint: string }> {
   const tracker: RateLimitTracker = { limit: null, remaining: null, used: null, resetAt: null };
   const targetProject = await findTargetProject(
@@ -2938,6 +3211,7 @@ async function fetchGitHubProjectStatusUncached(
     ownerLoginOverride,
     tracker,
     signal,
+    budget,
   );
 
   const repoMap = new Map<string, ProjectRepo>();
@@ -3027,38 +3301,52 @@ async function fetchGitHubProjectStatusUncached(
   let cursor: string | null = null;
   let pagesFetched = 0;
 
-  while (pagesFetched < 12) {
-    const page: ProjectDetailsPage = await githubGraphQL<ProjectDetailsPage>(
-      token,
-      PROJECT_DETAILS_QUERY,
-      { projectId: targetProject.id, cursor, includeRepos: pagesFetched === 0 },
-      tracker,
-      signal,
-    );
+  // Fetch project repositories + open PR stubs in parallel with item pagination so page 0 stays light
+  const fetchAllItemPages = async () => {
+    while (pagesFetched < 15) {
+      const page: ProjectDetailsPage = await githubGraphQL<ProjectDetailsPage>(
+        token,
+        PROJECT_DETAILS_QUERY,
+        { projectId: targetProject.id, cursor },
+        tracker,
+        signal,
+        { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
+      );
 
-    const projectNode = page.node;
-    if (!projectNode) break;
+      const projectNode = page.node;
+      if (!projectNode) break;
 
-    if (pagesFetched === 0) {
-      for (const repoNode of projectNode.repositories?.nodes || []) {
-        if (!repoNode) continue;
-        registerRepo(repoNode);
-        for (const prRef of repoNode.pullRequests?.nodes || []) {
-          if (prRef?.id) repoOpenPrIds.push(prRef.id);
+      for (const itemNode of projectNode.items?.nodes || []) {
+        if (itemNode && itemNode.content) {
+          rawItems.push(itemNode);
         }
       }
-    }
 
-    for (const itemNode of projectNode.items?.nodes || []) {
-      if (itemNode && itemNode.content) {
-        rawItems.push(itemNode);
-      }
+      pagesFetched += 1;
+      const pageInfo = projectNode.items?.pageInfo;
+      if (!pageInfo?.hasNextPage || !pageInfo.endCursor) break;
+      cursor = pageInfo.endCursor;
     }
+  };
 
-    pagesFetched += 1;
-    const pageInfo = projectNode.items?.pageInfo;
-    if (!pageInfo?.hasNextPage || !pageInfo.endCursor) break;
-    cursor = pageInfo.endCursor;
+  const [reposPage] = await Promise.all([
+    githubGraphQL<ProjectDetailsPage>(
+      token,
+      PROJECT_REPOS_QUERY,
+      { projectId: targetProject.id },
+      tracker,
+      signal,
+      { timeoutMs: CORE_REQUEST_TIMEOUT_MS, maxRetries: 1, budget },
+    ),
+    fetchAllItemPages(),
+  ]);
+
+  for (const repoNode of reposPage.node?.repositories?.nodes || []) {
+    if (!repoNode) continue;
+    registerRepo(repoNode);
+    for (const prRef of repoNode.pullRequests?.nodes || []) {
+      if (prRef?.id) repoOpenPrIds.push(prRef.id);
+    }
   }
 
   // Register repositories from project items too so all nameWithOwner mappings exist early
@@ -3101,8 +3389,8 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
-  const [fullPrById, nativeBlockedByMap] = await Promise.all([
-    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker, signal),
+  const [fullPrById, blockedByResult] = await Promise.all([
+    fetchFullPullRequestsByIds(token, Array.from(prIdsToEnrich), tracker, signal, budget),
     fetchNativeBlockedBy(
       token,
       openIssueContentIdsForBlockedBy,
@@ -3110,8 +3398,10 @@ async function fetchGitHubProjectStatusUncached(
       tracker,
       signal,
       forceRefresh,
+      budget,
     ),
   ]);
+  const nativeBlockedByMap = blockedByResult.map;
 
   const allRepoOpenPrs: RawPrNode[] = [];
   for (const prId of repoOpenPrIds) {
@@ -3205,14 +3495,17 @@ async function fetchGitHubProjectStatusUncached(
     }
   }
 
+  let mentionsIncomplete = false;
   if (mentionedLoginsToResolve.size > 0) {
-    await resolveUnknownMentionedUsers(
+    const mentionRes = await resolveUnknownMentionedUsers(
       token,
       Array.from(mentionedLoginsToResolve),
       knownUsersByLogin,
       tracker,
       signal,
+      budget,
     );
+    mentionsIncomplete = mentionRes.incomplete;
   }
 
   const resolveMentionedLogin = (login: string): PersonInfo | null => {
@@ -4058,9 +4351,12 @@ async function fetchGitHubProjectStatusUncached(
   };
 
   // Collect external refs not already present in trackedItems or fullPrById
-  const externalLookupTargets: Array<{ owner: string; repoName: string; number: number }> = [];
+  // Active (open) items are tagged with higher priority so their prerequisites are enriched first
+  const externalLookupTargets: ExternalRefLookupTarget[] = [];
   for (const item of trackedItems) {
     const raws = rawPrerequisitesByItemId.get(item.id) || [];
+    const priority: ExternalRefLookupTarget['priority'] =
+      item.pendingKind === 'completed' ? 'completed' : 'active';
     for (const raw of raws) {
       if (!raw.ref) continue;
       const effectiveDefaultRepoId = raw.contextRepoId || item.repoId;
@@ -4078,18 +4374,26 @@ async function fetchGitHubProjectStatusUncached(
           owner: repoMeta.owner,
           repoName: repoMeta.name,
           number: raw.ref.number,
+          priority,
         });
       }
     }
   }
 
-  const resolvedExternalRefs = await resolveExternalRefs(
+  const externalRefEnrichment = await resolveExternalRefs(
     token,
     externalLookupTargets,
     tracker,
     signal,
     forceRefresh,
+    budget,
   );
+  const resolvedExternalRefs = externalRefEnrichment.resolvedMap;
+  const enrichmentStatus: SyncEnrichmentStatus = {
+    ...externalRefEnrichment.status,
+    blockedByIncomplete: blockedByResult.incomplete,
+    mentionsIncomplete,
+  };
 
   const resolutionCtx: DependencyResolutionContext = {
     ...baseResolutionCtx,
@@ -4552,10 +4856,13 @@ async function fetchGitHubProjectStatusUncached(
       ? sanitizeHttpsUrl(targetProject.url)
       : null;
 
+  const syncedAtIso = new Date().toISOString();
   const result: ProjectStatusResponse = {
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     projectTitle: targetProject.title || TARGET_PROJECT_TITLE,
     projectUrl: safeProjectUrl,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: syncedAtIso,
+    lastSuccessfulSyncAt: syncedAtIso,
     authMode,
     repositories,
     items: trackedItems,
@@ -4568,6 +4875,7 @@ async function fetchGitHubProjectStatusUncached(
     },
     isStale: false,
     staleReason: null,
+    enrichmentStatus,
   };
 
   const fingerprint = await buildFingerprintString(fpItemEntries, fpPrEntries);
@@ -4582,7 +4890,11 @@ export async function fetchGitHubProjectStatus(
 ): Promise<ProjectStatusResponse> {
   const cacheKey = await sha256Hex(`${ownerLoginOverride || ''}:${token}`);
   const now = Date.now();
-  const cached = responseCache.get(cacheKey);
+  const rawCached = responseCache.get(cacheKey);
+  const cached = rawCached && hasCurrentSnapshotSchema(rawCached.data) ? rawCached : undefined;
+  if (rawCached && !cached) {
+    responseCache.delete(cacheKey);
+  }
 
   if (cached) {
     if (!forceRefresh && cached.expiresAt > now) {
@@ -4608,6 +4920,7 @@ export async function fetchGitHubProjectStatus(
     inFlightRequests.delete(cacheKey);
   }
 
+  const syncBudget = new SyncDeadlineBudget(OVERALL_SYNC_TIMEOUT_MS, now);
   const syncController = new AbortController();
   const overallTimeoutId = setTimeout(() => syncController.abort(), OVERALL_SYNC_TIMEOUT_MS);
 
@@ -4628,16 +4941,20 @@ export async function fetchGitHubProjectStatus(
           cacheKey,
           ownerLoginOverride,
           syncController.signal,
+          syncBudget,
         );
         if (fpCheck && fpCheck.fingerprint === cached.fingerprint) {
           const verifiedAt = Date.now();
+          const verifiedIso = new Date(verifiedAt).toISOString();
           const ttlMs =
             fpCheck.tracker.remaining !== null && fpCheck.tracker.remaining < 500
               ? LOW_QUOTA_CACHE_TTL_MS
               : CACHE_TTL_MS;
           const refreshedSnapshot: ProjectStatusResponse = {
             ...cached.data,
-            fetchedAt: new Date(verifiedAt).toISOString(),
+            schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+            fetchedAt: verifiedIso,
+            lastSuccessfulSyncAt: verifiedIso,
             rateLimit: {
               limit: fpCheck.tracker.limit,
               remaining: fpCheck.tracker.remaining,
@@ -4667,6 +4984,7 @@ export async function fetchGitHubProjectStatus(
         ownerLoginOverride,
         syncController.signal,
         forceRefresh || fpChanged,
+        syncBudget,
       );
       const completedAt = Date.now();
       const ttlMs =
@@ -4700,7 +5018,8 @@ export async function fetchGitHubProjectStatus(
         throw err;
       }
 
-      const stale = responseCache.get(cacheKey);
+      const rawStale = responseCache.get(cacheKey);
+      const stale = rawStale && hasCurrentSnapshotSchema(rawStale.data) ? rawStale : undefined;
       const isRateLimit = err instanceof GitHubProjectError && err.code === 'RATE_LIMITED';
       const isTransientServer = err instanceof GitHubProjectError && err.status >= 500;
 
@@ -4721,6 +5040,8 @@ export async function fetchGitHubProjectStatus(
 
         const stalePayload: ProjectStatusResponse = {
           ...stale.data,
+          schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+          lastSuccessfulSyncAt: stale.data.lastSuccessfulSyncAt || stale.data.fetchedAt,
           isStale: true,
           staleReason: err.message,
           rateLimit: {

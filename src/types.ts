@@ -241,10 +241,21 @@ export interface ProjectRateLimitInfo {
   resetAt: string | null;
 }
 
+export interface SyncEnrichmentStatus {
+  externalRefsTotal: number;
+  externalRefsResolved: number;
+  externalRefsUnresolved: number;
+  externalRefsIncomplete: boolean;
+  blockedByIncomplete?: boolean;
+  mentionsIncomplete?: boolean;
+}
+
 export interface ProjectStatusResponse {
+  schemaVersion?: number;
   projectTitle: string;
   projectUrl: string | null;
   fetchedAt: string;
+  lastSuccessfulSyncAt?: string;
   authMode: 'token' | 'oauth';
   repositories: ProjectRepo[];
   items: TrackedItem[];
@@ -252,6 +263,7 @@ export interface ProjectStatusResponse {
   rateLimit?: ProjectRateLimitInfo | null;
   isStale?: boolean;
   staleReason?: string | null;
+  enrichmentStatus?: SyncEnrichmentStatus | null;
 }
 
 export interface AuthStatusResponse {

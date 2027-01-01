@@ -71,12 +71,12 @@ import {
   type NotificationSoundPreset,
 } from './utils/notificationSound';
 import { NonJsonResponseError, parseJsonResponse } from './utils/apiClient';
+import { loadCachedSnapshot, saveCachedSnapshot } from './utils/snapshotCache';
 
 const AUTO_SYNC_SECONDS = 30;
 const AUTH_FETCH_TIMEOUT_MS = 12_000;
 const STATUS_FETCH_TIMEOUT_MS = 40_000;
 const IN_FLIGHT_WATCHDOG_MS = 48_000;
-const SNAPSHOT_STORAGE_KEY = 'riton-last-project-snapshot-v1';
 const ME_PERSON_STORAGE_KEY = 'riton-me-person-id-v1';
 const BASE_TITLE = 'Riton Hackathon ID 2026 — وضعیت موارد در انتظار';
 
@@ -151,30 +151,6 @@ async function fetchJsonWithTimeout<T>(
     if (parentSignal) {
       parentSignal.removeEventListener('abort', onParentAbort);
     }
-  }
-}
-
-function loadCachedSnapshot(): ProjectStatusResponse | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(SNAPSHOT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as ProjectStatusResponse;
-    if (parsed && Array.isArray(parsed.items) && Array.isArray(parsed.repositories)) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedSnapshot(snapshot: ProjectStatusResponse): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Ignore storage quota errors
   }
 }
 
@@ -300,6 +276,9 @@ export default function App() {
   // Data, Stale-While-Revalidate, and loading state
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [data, setData] = useState<ProjectStatusResponse | null>(initialSnapshot);
+  const [isShowingCachedSnapshot, setIsShowingCachedSnapshot] = useState<boolean>(
+    () => Boolean(initialSnapshot),
+  );
   const [loading, setLoading] = useState(!initialSnapshot);
   const [slowLoadingSeconds, setSlowLoadingSeconds] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -336,6 +315,7 @@ export default function App() {
   const [osNotifyNote, setOsNotifyNote] = useState<string | null>(null);
 
   const prevItemsRef = useRef<TrackedItem[] | null>(initialSnapshot ? initialSnapshot.items : null);
+  const isShowingCachedSnapshotRef = useRef<boolean>(Boolean(initialSnapshot));
   const inFlightRef = useRef(false);
   const inFlightStartedAtRef = useRef<number>(0);
   const activeControllerRef = useRef<AbortController | null>(null);
@@ -579,6 +559,8 @@ export default function App() {
 
           if (!authJson.authenticated) {
             setData(null);
+            setIsShowingCachedSnapshot(false);
+            isShowingCachedSnapshotRef.current = false;
             prevItemsRef.current = null;
             setErrorCode('NEEDS_AUTH');
             return;
@@ -605,6 +587,8 @@ export default function App() {
               oauthConfigured: Boolean(payload.oauthConfigured ?? prev?.oauthConfigured),
             }));
             setData(null);
+            setIsShowingCachedSnapshot(false);
+            isShowingCachedSnapshotRef.current = false;
             prevItemsRef.current = null;
             setErrorCode(payload.code);
             setErrorMessage(payload.error || null);
@@ -622,12 +606,15 @@ export default function App() {
             }
             setErrorCode('RATE_LIMITED');
             setErrorMessage(payload.error || 'سهمیه درخواست‌های گیتهاب موقتاً تکمیل شده است.');
-            setData((current) => {
-              if (current) return current;
-              const cached = loadCachedSnapshot();
-              if (cached) prevItemsRef.current = cached.items;
-              return cached;
-            });
+            const fallbackSnapshot = prevItemsRef.current !== null ? null : loadCachedSnapshot();
+            if (fallbackSnapshot) {
+              prevItemsRef.current = fallbackSnapshot.items;
+              setData(fallbackSnapshot);
+            }
+            if (prevItemsRef.current !== null || fallbackSnapshot) {
+              setIsShowingCachedSnapshot(true);
+              isShowingCachedSnapshotRef.current = true;
+            }
             return;
           }
 
@@ -636,7 +623,17 @@ export default function App() {
           nextSyncAtRef.current = Date.now() + retrySeconds * 1000;
           setSecondsUntilSync(retrySeconds);
 
-          if (!silent || consecutiveFailuresRef.current >= 2) {
+          const fallbackSnapshot = prevItemsRef.current !== null ? null : loadCachedSnapshot();
+          if (fallbackSnapshot) {
+            prevItemsRef.current = fallbackSnapshot.items;
+            setData(fallbackSnapshot);
+          }
+          if (prevItemsRef.current !== null || fallbackSnapshot) {
+            setIsShowingCachedSnapshot(true);
+            isShowingCachedSnapshotRef.current = true;
+          }
+
+          if (!silent || isShowingCachedSnapshotRef.current || consecutiveFailuresRef.current >= 2) {
             setErrorCode(payload.code || 'API_ERROR');
             setErrorMessage(
               payload.error ||
@@ -658,6 +655,8 @@ export default function App() {
 
         if (payload.isStale) {
           consecutiveFailuresRef.current += 1;
+          setIsShowingCachedSnapshot(true);
+          isShowingCachedSnapshotRef.current = true;
           const isRateLimited = payload.rateLimit?.remaining === 0;
           if (isRateLimited && payload.rateLimit?.resetAt) {
             setRateLimitResetAt(payload.rateLimit.resetAt);
@@ -678,6 +677,8 @@ export default function App() {
           );
         } else {
           consecutiveFailuresRef.current = 0;
+          setIsShowingCachedSnapshot(false);
+          isShowingCachedSnapshotRef.current = false;
           saveCachedSnapshot(payload);
           setErrorCode(null);
           setErrorMessage(null);
@@ -711,18 +712,19 @@ export default function App() {
               ? 'پاسخ گیتهاب بیش از حد طول کشید. همگام‌سازی خودکار مجدداً تلاش می‌کند.'
               : 'امکان ارتباط با سرور وجود ندارد. همگام‌سازی خودکار مجدداً تلاش می‌کند.';
 
-        if (!silent || consecutiveFailuresRef.current >= 2) {
-          setErrorCode(err instanceof NonJsonResponseError ? 'API_ERROR' : 'NETWORK_ERROR');
-          setErrorMessage(message);
+        const fallbackSnapshot = prevItemsRef.current !== null ? null : loadCachedSnapshot();
+        if (fallbackSnapshot) {
+          prevItemsRef.current = fallbackSnapshot.items;
+          setData(fallbackSnapshot);
+        }
+        if (prevItemsRef.current !== null || fallbackSnapshot) {
+          setIsShowingCachedSnapshot(true);
+          isShowingCachedSnapshotRef.current = true;
         }
 
-        if (!silent) {
-          setData((current) => {
-            if (current) return current;
-            const cached = loadCachedSnapshot();
-            if (cached) prevItemsRef.current = cached.items;
-            return cached;
-          });
+        if (!silent || isShowingCachedSnapshotRef.current || consecutiveFailuresRef.current >= 2) {
+          setErrorCode(err instanceof NonJsonResponseError ? 'API_ERROR' : 'NETWORK_ERROR');
+          setErrorMessage(message);
         }
       } finally {
         if (isLatest()) {
@@ -1515,17 +1517,30 @@ export default function App() {
               </div>
             )}
 
-            {/* Quiet Sync Status or Zero-Shift Warning Retry */}
-            {data && errorMessage ? (
+            {/* Quiet Sync Status or Cached/Stale Warning Retry */}
+            {data && (errorMessage || data.isStale || isShowingCachedSnapshot) ? (
               <button
                 type="button"
                 onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
-                title={errorMessage}
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[8px] text-[11.5px] font-medium sem-amber border transition-colors cursor-pointer whitespace-nowrap"
+                title={
+                  errorMessage ||
+                  data.staleReason ||
+                  `در حال نمایش داده کش‌شده (آخرین همگام‌سازی موفق: ${formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt, true)})`
+                }
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[8px] text-[11.5px] font-medium sem-amber border transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden md:inline">خطای همگام‌سازی · تلاش مجدد</span>
-                <span className="md:hidden">تلاش مجدد</span>
+                <span className="hidden md:inline">داده کش‌شده</span>
+                <span className="hidden md:inline opacity-60" aria-hidden="true">
+                  ·
+                </span>
+                <bdi dir="ltr" className="font-mono text-[11px]">
+                  {formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt, true)}
+                </bdi>
+                <span className="hidden xl:inline opacity-60" aria-hidden="true">
+                  ·
+                </span>
+                <span className="hidden xl:inline">تلاش مجدد</span>
               </button>
             ) : data ? (
               <button
@@ -1533,8 +1548,8 @@ export default function App() {
                 onClick={handleToggleAutoSync}
                 title={
                   autoSyncEnabled
-                    ? `آخرین همگام‌سازی: ${formatClockTime(data.fetchedAt, true)} · بروزرسانی بعدی در ${secondsUntilSync} ثانیه · کلیک برای توقف`
-                    : `بروزرسانی خودکار متوقف است · کلیک برای شروع مجدد`
+                    ? `آخرین همگام‌سازی موفق: ${formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt, true)} · بروزرسانی بعدی در ${secondsUntilSync} ثانیه · کلیک برای توقف`
+                    : `بروزرسانی خودکار متوقف است · آخرین همگام‌سازی موفق: ${formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt, true)} · کلیک برای شروع مجدد`
                 }
                 className="hidden md:inline-flex items-center gap-1.5 h-8 px-2 rounded-[8px] text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/70 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
               >
@@ -1544,7 +1559,7 @@ export default function App() {
                   <Play className="w-3 h-3 sem-text-amber" />
                 )}
                 <bdi dir="ltr" className="font-mono text-[var(--text-secondary)]">
-                  {formatClockTime(data.fetchedAt)}
+                  {formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt)}
                 </bdi>
                 <span className="text-[var(--border-strong)]" aria-hidden="true">
                   ·
@@ -1852,6 +1867,44 @@ export default function App() {
 
             {/* Primary Content Column */}
             <div className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-3 sm:py-3.5 space-y-3">
+              {/* Explicit Cached / Stale Snapshot Notice */}
+              {(errorMessage || data.isStale || isShowingCachedSnapshot) && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="px-3.5 py-2.5 rounded-[10px] sem-amber border text-xs flex flex-wrap items-center justify-between gap-x-4 gap-y-2"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span className="font-semibold shrink-0">
+                      {errorMessage || data.isStale
+                        ? 'نمایش داده کش‌شده (قدیمی)'
+                        : 'نمایش آخرین وضعیت ذخیره‌شده تا تکمیل همگام‌سازی'}
+                    </span>
+                    <span className="text-[11.5px] opacity-90">
+                      آخرین همگام‌سازی موفق:{' '}
+                      <bdi dir="ltr" className="font-mono font-semibold tabular-nums">
+                        {formatClockTime(data.lastSuccessfulSyncAt || data.fetchedAt, true)}
+                      </bdi>
+                    </span>
+                    {(errorMessage || data.staleReason) && (
+                      <span className="text-[11.5px] opacity-90">
+                        — {errorMessage || data.staleReason}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => loadProjectStatus({ forceRefresh: true, silent: false })}
+                    disabled={refreshing || loading}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] text-[11.5px] font-medium border border-current/25 hover:bg-current/10 disabled:opacity-60 transition-colors cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+                    <span>{refreshing ? 'در حال تلاش...' : 'تلاش مجدد'}</span>
+                  </button>
+                </div>
+              )}
+
               {/* Cohesive Unified Progress + Stage Summary Surface */}
               <section
                 aria-label="خلاصه وضعیت و فیلتر مرحله"
