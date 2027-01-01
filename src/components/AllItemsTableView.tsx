@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import type { PersonInfo, TrackedItem } from '../types';
 import {
+  formatPrerequisiteBreakdown,
+  getItemPrerequisiteCounts,
+} from '../utils/dependencyCounts';
+import {
   PENDING_KIND_META,
   formatRelativePersianTime,
   formatRepoRef,
@@ -596,7 +600,8 @@ export function AllItemsTableView({
                   }
                 }
 
-                const openPrereqCount = item.prerequisites.filter((p) => p.status === 'open').length;
+                const prereqCounts = getItemPrerequisiteCounts(item);
+                const prereqBreakdown = formatPrerequisiteBreakdown(prereqCounts);
                 const blockingCount = (item.blockingItems ?? []).length;
                 const displayRepo = resolveShortRepoName(item.repoName, shortRepoNames);
 
@@ -788,19 +793,22 @@ export function AllItemsTableView({
                           </div>
                         )}
 
-                        {(openPrereqCount > 0 || blockingCount > 0) && (
-                          <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+                        {(prereqCounts.total > 0 || blockingCount > 0) && (
+                          <div
+                            className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap"
+                            title={prereqBreakdown || undefined}
+                          >
                             <Link2 className="w-3 h-3 sem-text-violet shrink-0" />
                             <span>
-                              {openPrereqCount > 0 ? `${openPrereqCount} پیش‌نیاز` : ''}
-                              {openPrereqCount > 0 && blockingCount > 0 ? ' · ' : ''}
+                              {prereqCounts.total > 0 ? `${prereqCounts.total} پیش‌نیاز` : ''}
+                              {prereqCounts.total > 0 && blockingCount > 0 ? ' · ' : ''}
                               {blockingCount > 0 ? `${blockingCount} وابسته` : ''}
                             </span>
                           </div>
                         )}
 
                         {visiblePrs.length === 0 &&
-                          openPrereqCount === 0 &&
+                          prereqCounts.total === 0 &&
                           blockingCount === 0 && (
                             <span className="text-xs text-[var(--text-faint)]">—</span>
                           )}

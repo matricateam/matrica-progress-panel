@@ -261,12 +261,22 @@ export function formatRepoRef(
   number: number | null | undefined,
   kind: 'issue' | 'pull_request' | 'draft' = 'issue',
   shortNameMap?: Map<string, string>,
+  targetOwner?: string | null,
+  currentOwner?: string | null,
 ): string {
+  const ownerDiffers =
+    Boolean(targetOwner) &&
+    Boolean(currentOwner) &&
+    targetOwner!.toLowerCase() !== currentOwner!.toLowerCase();
   const showRepo =
     Boolean(targetRepoName) &&
-    (!currentRepoName || targetRepoName!.toLowerCase() !== currentRepoName.toLowerCase());
+    (ownerDiffers ||
+      !currentRepoName ||
+      targetRepoName!.toLowerCase() !== currentRepoName.toLowerCase());
   const repoPrefix = showRepo
-    ? resolveShortRepoName(targetRepoName!, shortNameMap)
+    ? ownerDiffers
+      ? `${targetOwner}/${targetRepoName!}`
+      : resolveShortRepoName(targetRepoName!, shortNameMap)
     : '';
   if (number == null) return repoPrefix;
   if (kind === 'pull_request') {

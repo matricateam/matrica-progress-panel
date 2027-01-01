@@ -5,7 +5,9 @@ import { formatRepoRef, isSafeExternalUrl } from '../utils/formatters';
 interface TaskPrerequisitesInlineProps {
   prerequisites?: TaskPrerequisite[];
   currentRepoName?: string;
+  currentRepoOwner?: string | null;
   shortRepoNames?: Map<string, string>;
+  hasExternalTrace?: boolean;
   variant?: 'row' | 'table';
   hideWhenEmpty?: boolean;
   onInspectLinkedItem?: (itemId: string) => void;
@@ -14,7 +16,9 @@ interface TaskPrerequisitesInlineProps {
 export function TaskPrerequisitesInline({
   prerequisites = [],
   currentRepoName,
+  currentRepoOwner,
   shortRepoNames,
+  hasExternalTrace = false,
   variant = 'row',
   hideWhenEmpty = false,
   onInspectLinkedItem,
@@ -43,6 +47,8 @@ export function TaskPrerequisitesInline({
                   prereq.refNumber,
                   prereq.refType === 'pull_request' ? 'pull_request' : 'issue',
                   shortRepoNames,
+                  prereq.refOwner,
+                  currentRepoOwner,
                 )
               : null;
 
@@ -118,7 +124,7 @@ export function TaskPrerequisitesInline({
       >
         <ListChecks className="w-3.5 h-3.5 shrink-0" />
         <span>
-          پیش‌نیازها
+          {hasExternalTrace ? 'سایر پیش‌نیازها' : 'پیش‌نیازها'}
           {prerequisites.length > 1 ? ` (${prerequisites.length})` : ''}
           {reviewCount > 0 ? ' · از کد ریویو' : ''}:
         </span>
@@ -136,6 +142,8 @@ export function TaskPrerequisitesInline({
                   prereq.refNumber,
                   prereq.refType === 'pull_request' ? 'pull_request' : 'issue',
                   shortRepoNames,
+                  prereq.refOwner,
+                  currentRepoOwner,
                 )
               : null;
 

@@ -50,17 +50,53 @@ export type PrerequisiteSource =
 
 export type PrerequisiteStatus = 'open' | 'done' | 'unknown';
 
+export type GitHubResourceType = 'issue' | 'pull_request' | 'unknown';
+
+export interface CanonicalResourceIdentity {
+  owner: string | null;
+  repo: string | null;
+  resourceType: GitHubResourceType;
+  number: number;
+  key: string;
+}
+
+export type RelationshipKind =
+  | 'confirmed_prerequisite'
+  | 'dependent_issue'
+  | 'implementation_pr'
+  | 'ordinary_reference'
+  | 'related_issue'
+  | 'unknown_relationship';
+
+export interface ClassifiedRelationship {
+  kind: RelationshipKind;
+  resource: CanonicalResourceIdentity | null;
+  label?: string | null;
+  url?: string | null;
+  source?: string;
+}
+
+export interface PrerequisiteCounts {
+  total: number;
+  completed: number;
+  unresolved: number;
+  unknown: number;
+}
+
 export interface TaskPrerequisite {
   id: string;
   label: string;
   refType: 'issue' | 'pull_request' | 'text';
   refNumber?: number | null;
+  refOwner?: string | null;
   refRepoName?: string | null;
   refUrl?: string | null;
+  canonicalKey?: string | null;
   linkedItemId?: string | null;
   status: PrerequisiteStatus;
   source: PrerequisiteSource;
   fromCodeReview: boolean;
+  isCircular?: boolean;
   notedBy?: PersonInfo | null;
   notedAt?: string | null;
   sourcePrNumber?: number | null;
@@ -91,11 +127,14 @@ export interface ExternalWaitingEntry {
   summary: string;
   targetKind: 'issue' | 'pull_request';
   targetItemId: string | null;
+  targetOwner?: string | null;
   targetRepoName: string;
   targetNumber: number | null;
+  targetCanonicalKey?: string | null;
   targetTitle: string;
   targetUrl: string | null;
   prNumber?: number | null;
+  prOwner?: string | null;
   prRepoName?: string | null;
   prUrl?: string | null;
   relation: 'prerequisite' | 'linked_pr_issue' | 'sub_issue';
@@ -106,9 +145,12 @@ export interface DependentItemRef {
   id: string;
   kind: 'issue' | 'pull_request' | 'draft';
   number: number | null;
+  owner?: string | null;
   repoName: string;
+  canonicalKey?: string | null;
   title: string;
   url: string | null;
+  isCircular?: boolean;
 }
 
 export interface LinkedPullRequest {
@@ -116,6 +158,7 @@ export interface LinkedPullRequest {
   number: number;
   title: string;
   url: string | null;
+  repoOwner?: string | null;
   repoName: string | null;
   state: 'OPEN' | 'CLOSED' | 'MERGED';
   isDraft: boolean;
@@ -150,6 +193,7 @@ export interface TrackedItem {
   title: string;
   url: string | null;
   repoId: string;
+  repoOwner?: string | null;
   repoName: string;
   projectStatus: string | null;
   priority: string | null;
@@ -158,6 +202,9 @@ export interface TrackedItem {
   author: PersonInfo | null;
   linkedPrs: LinkedPullRequest[];
   prerequisites: TaskPrerequisite[];
+  prerequisiteCounts?: PrerequisiteCounts;
+  dependencyCycles?: string[][];
+  relationships?: ClassifiedRelationship[];
   pendingKind: PendingKind;
   pendingCategory: PendingCategory;
   waitingOn: PersonInfo[];

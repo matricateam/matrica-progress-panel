@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { ChevronDown, GitBranch, Link2 } from 'lucide-react';
 import type { TrackedItem } from '../types';
+import {
+  formatPrerequisiteSummaryText,
+  getItemPrerequisiteCounts,
+} from '../utils/dependencyCounts';
 import { formatRepoRef } from '../utils/formatters';
 import {
   ExternalWaitingTrace,
@@ -27,37 +31,40 @@ export function IssueDependenciesStrip({
 
   const externalEntries = item.externalWaitingOn ?? [];
   const blockingItems = item.blockingItems ?? [];
+  const prereqCounts = getItemPrerequisiteCounts(item);
   const remainingPrereqs = filterPrerequisitesNotInExternal(
     item.prerequisites,
     externalEntries,
     item.repoName,
+    item.repoOwner,
   );
 
-  const uniqueExternalTargets = new Set(
-    externalEntries.map(
-      (ext) =>
-        ext.targetItemId ||
-        `${ext.targetKind}:${ext.targetRepoName.toLowerCase()}#${ext.targetNumber ?? ext.targetTitle}`,
-    ),
-  );
-  const openRemainingPrereqsCount = remainingPrereqs.filter((p) => p.status !== 'done').length;
-  const dependsOnCount = uniqueExternalTargets.size + openRemainingPrereqsCount;
-  const donePrereqsCount = remainingPrereqs.filter((p) => p.status === 'done').length;
   const blockingCount = blockingItems.length;
-
   const hasAny =
-    externalEntries.length > 0 || remainingPrereqs.length > 0 || blockingCount > 0;
+    prereqCounts.total > 0 || externalEntries.length > 0 || blockingCount > 0;
   if (!hasAny) return null;
 
+  const prereqSummary = formatPrerequisiteSummaryText(prereqCounts);
   const parts: string[] = [];
-  if (dependsOnCount > 0) {
-    parts.push(`وابسته به ${dependsOnCount} مورد`);
-  } else if (donePrereqsCount > 0) {
-    parts.push(`${donePrereqsCount} پیش‌نیاز انجام‌شده`);
+  if (prereqSummary) {
+    parts.push(prereqSummary);
+  } else if (externalEntries.length > 0) {
+    const uniqueExternalTargets = new Set(
+      externalEntries.map(
+        (ext) =>
+          ext.targetItemId ||
+          ext.targetCanonicalKey ||
+          `${ext.targetKind}:${ext.targetRepoName.toLowerCase()}#${ext.targetNumber ?? ext.targetTitle}`,
+      ),
+    );
+    parts.push(`وابسته به ${uniqueExternalTargets.size} مورد`);
   }
   if (blockingCount > 0) {
     parts.push(`مسدودکننده ${blockingCount} مورد`);
   }
+
+  const hasActiveDependency =
+    prereqCounts.unresolved > 0 || prereqCounts.unknown > 0 || externalEntries.length > 0;
 
   return (
     <div className="pt-0.5">
@@ -70,7 +77,7 @@ export function IssueDependenciesStrip({
         aria-expanded={expanded}
         className="inline-flex items-center gap-1.5 px-1.5 py-0.5 -ms-1.5 rounded-[6px] text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-elevated)] transition-colors duration-150 cursor-pointer"
       >
-        {dependsOnCount > 0 ? (
+        {hasActiveDependency ? (
           <Link2 className="w-3 h-3 sem-text-violet shrink-0" />
         ) : (
           <GitBranch className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
@@ -89,6 +96,7 @@ export function IssueDependenciesStrip({
           <ExternalWaitingTrace
             entries={externalEntries}
             currentRepoName={item.repoName}
+            currentRepoOwner={item.repoOwner}
             highlightPersonId={highlightPersonId}
             shortRepoNames={shortRepoNames}
             onSelectItemById={onSelectItemById}
@@ -104,6 +112,8 @@ export function IssueDependenciesStrip({
                   dep.number,
                   dep.kind,
                   shortRepoNames,
+                  dep.owner,
+                  item.repoOwner,
                 );
                 return onSelectItemById ? (
                   <button
@@ -111,7 +121,7 @@ export function IssueDependenciesStrip({
                     type="button"
                     onClick={() => onSelectItemById(dep.id)}
                     className="font-mono text-[var(--text-secondary)] hover:text-[var(--accent-primary)] underline underline-offset-2 cursor-pointer"
-                    title={`${dep.repoName} — ${dep.title}`}
+                    title={`${dep.owner ? `${dep.owner}/` : ''}${dep.repoName} — ${dep.title}`}
                   >
                     <bdi dir="ltr">{depRef || dep.title}</bdi>
                   </button>
@@ -137,7 +147,9 @@ export function IssueDependenciesStrip({
             <TaskPrerequisitesInline
               prerequisites={remainingPrereqs}
               currentRepoName={item.repoName}
+              currentRepoOwner={item.repoOwner}
               shortRepoNames={shortRepoNames}
+              hasExternalTrace={externalEntries.length > 0}
               hideWhenEmpty
               onInspectLinkedItem={onSelectItemById}
             />

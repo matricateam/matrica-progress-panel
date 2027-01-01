@@ -15,6 +15,7 @@ import { PersonAvatar } from './PersonAvatar';
 interface ExternalWaitingTraceProps {
   entries: ExternalWaitingEntry[];
   currentRepoName: string;
+  currentRepoOwner?: string | null;
   highlightPersonId?: string | null;
   shortRepoNames?: Map<string, string>;
   onSelectItemById?: (itemId: string) => void;
@@ -24,11 +25,13 @@ interface GroupedTarget {
   key: string;
   targetItemId: string | null;
   targetKind: 'issue' | 'pull_request';
+  targetOwner: string | null;
   targetRepoName: string;
   targetNumber: number | null;
   targetTitle: string;
   targetUrl: string | null;
   prNumber: number | null;
+  prOwner: string | null;
   prRepoName: string | null;
   prUrl: string | null;
   pendingKind: PendingKind;
@@ -41,23 +44,39 @@ export function filterPrerequisitesNotInExternal(
   prerequisites: TaskPrerequisite[] = [],
   externalEntries: ExternalWaitingEntry[] = [],
   currentRepoName?: string,
+  currentRepoOwner?: string | null,
 ): TaskPrerequisite[] {
   if (externalEntries.length === 0) return prerequisites;
 
   const coveredItemIds = new Set<string>();
-  const coveredRefs = new Set<string>();
+  const coveredCanonicalKeys = new Set<string>();
+  const coveredOwnerRepoNums = new Set<string>();
+  const coveredRepoNumsNoOwner = new Set<string>();
 
   for (const ext of externalEntries) {
     if (ext.targetItemId) {
       coveredItemIds.add(ext.targetItemId);
     }
+    if (ext.targetCanonicalKey) {
+      coveredCanonicalKeys.add(ext.targetCanonicalKey.toLowerCase());
+    }
     if (ext.targetNumber != null) {
       const repo = (ext.targetRepoName || currentRepoName || '').toLowerCase();
-      coveredRefs.add(`${repo}#${ext.targetNumber}`);
+      const owner = (ext.targetOwner || '').toLowerCase();
+      if (owner) {
+        coveredOwnerRepoNums.add(`${owner}/${repo}#${ext.targetNumber}`);
+      } else {
+        coveredRepoNumsNoOwner.add(`${repo}#${ext.targetNumber}`);
+      }
     }
     if (ext.prNumber != null) {
       const prRepo = (ext.prRepoName || ext.targetRepoName || currentRepoName || '').toLowerCase();
-      coveredRefs.add(`${prRepo}#${ext.prNumber}`);
+      const prOwner = (ext.prOwner || ext.targetOwner || '').toLowerCase();
+      if (prOwner) {
+        coveredOwnerRepoNums.add(`${prOwner}/${prRepo}#${ext.prNumber}`);
+      } else {
+        coveredRepoNumsNoOwner.add(`${prRepo}#${ext.prNumber}`);
+      }
     }
   }
 
@@ -66,9 +85,19 @@ export function filterPrerequisitesNotInExternal(
     if (prereq.linkedItemId && coveredItemIds.has(prereq.linkedItemId)) {
       return false;
     }
+    if (prereq.canonicalKey && coveredCanonicalKeys.has(prereq.canonicalKey.toLowerCase())) {
+      return false;
+    }
     if (prereq.refNumber != null) {
       const repo = (prereq.refRepoName || currentRepoName || '').toLowerCase();
-      if (coveredRefs.has(`${repo}#${prereq.refNumber}`)) {
+      const owner = (
+        prereq.refOwner ||
+        (repo === (currentRepoName || '').toLowerCase() ? currentRepoOwner || '' : '')
+      ).toLowerCase();
+      if (owner && coveredOwnerRepoNums.has(`${owner}/${repo}#${prereq.refNumber}`)) {
+        return false;
+      }
+      if (!owner && coveredRepoNumsNoOwner.has(`${repo}#${prereq.refNumber}`)) {
         return false;
       }
     }
@@ -79,6 +108,7 @@ export function filterPrerequisitesNotInExternal(
 export function ExternalWaitingTrace({
   entries,
   currentRepoName,
+  currentRepoOwner,
   highlightPersonId,
   shortRepoNames,
   onSelectItemById,
@@ -87,20 +117,24 @@ export function ExternalWaitingTrace({
 
   const groupMap = new Map<string, GroupedTarget>();
   for (const ext of entries) {
+    const ownerPrefix = ext.targetOwner ? `${ext.targetOwner.toLowerCase()}/` : '';
     const key =
       ext.targetItemId ||
-      `${ext.targetKind}:${ext.targetRepoName.toLowerCase()}#${ext.targetNumber ?? ext.targetTitle}`;
+      ext.targetCanonicalKey ||
+      `${ext.targetKind}:${ownerPrefix}${ext.targetRepoName.toLowerCase()}#${ext.targetNumber ?? ext.targetTitle}`;
     let group = groupMap.get(key);
     if (!group) {
       group = {
         key,
         targetItemId: ext.targetItemId,
         targetKind: ext.targetKind,
+        targetOwner: ext.targetOwner ?? null,
         targetRepoName: ext.targetRepoName,
         targetNumber: ext.targetNumber,
         targetTitle: ext.targetTitle,
         targetUrl: ext.targetUrl,
         prNumber: ext.prNumber ?? null,
+        prOwner: ext.prOwner ?? null,
         prRepoName: ext.prRepoName ?? null,
         prUrl: ext.prUrl ?? null,
         pendingKind: ext.pendingKind,
@@ -125,6 +159,7 @@ export function ExternalWaitingTrace({
 
     if (!group.prNumber && ext.prNumber) {
       group.prNumber = ext.prNumber;
+      group.prOwner = ext.prOwner ?? null;
       group.prRepoName = ext.prRepoName ?? null;
       group.prUrl = ext.prUrl ?? null;
     }
@@ -154,6 +189,8 @@ export function ExternalWaitingTrace({
             target.targetNumber,
             target.targetKind,
             shortRepoNames,
+            target.targetOwner,
+            currentRepoOwner,
           );
           const prRef =
             target.prNumber && target.targetKind !== 'pull_request'
@@ -163,6 +200,8 @@ export function ExternalWaitingTrace({
                   target.prNumber,
                   'pull_request',
                   shortRepoNames,
+                  target.prOwner ?? target.targetOwner,
+                  currentRepoOwner,
                 )
               : null;
           const kindMeta = PENDING_KIND_META[target.pendingKind];
@@ -172,7 +211,11 @@ export function ExternalWaitingTrace({
               {targetRef && (
                 <bdi
                   dir="ltr"
-                  title={target.targetRepoName}
+                  title={
+                    target.targetOwner
+                      ? `${target.targetOwner}/${target.targetRepoName}`
+                      : target.targetRepoName
+                  }
                   className={`font-mono text-[11px] font-semibold shrink-0 tabular-nums ${
                     target.matchesHighlight
                       ? 'sem-text-violet'

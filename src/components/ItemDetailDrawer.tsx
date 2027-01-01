@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import type { TrackedItem } from '../types';
 import {
+  formatPrerequisiteBreakdown,
+  getItemPrerequisiteCounts,
+} from '../utils/dependencyCounts';
+import {
   PENDING_KIND_META,
   formatPrerequisiteSource,
   formatRelativePersianTime,
@@ -431,6 +435,9 @@ export function ItemDetailDrawer({
                         item.repoName,
                         ext.targetNumber,
                         ext.targetKind,
+                        undefined,
+                        ext.targetOwner,
+                        item.repoOwner,
                       );
                       const prRef =
                         ext.prNumber && ext.targetKind !== 'pull_request'
@@ -439,6 +446,9 @@ export function ItemDetailDrawer({
                               item.repoName,
                               ext.prNumber,
                               'pull_request',
+                              undefined,
+                              ext.prOwner ?? ext.targetOwner,
+                              item.repoOwner,
                             )
                           : null;
 
@@ -532,7 +542,15 @@ export function ItemDetailDrawer({
                   </h3>
                   <ul className="divide-y divide-[var(--border-subtle)] border-t border-b border-[var(--border-subtle)]">
                     {item.blockingItems!.map((dep) => {
-                      const depRef = formatRepoRef(dep.repoName, item.repoName, dep.number, dep.kind);
+                      const depRef = formatRepoRef(
+                        dep.repoName,
+                        item.repoName,
+                        dep.number,
+                        dep.kind,
+                        undefined,
+                        dep.owner,
+                        item.repoOwner,
+                      );
                       return (
                         <li key={dep.id} className="py-2.5 flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2 min-w-0 text-xs">
@@ -608,17 +626,30 @@ export function ItemDetailDrawer({
               )}
 
               <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h3 className="text-xs font-semibold text-[var(--text-muted)] inline-flex items-center gap-1.5">
-                    <ListChecks className="w-3.5 h-3.5" />
-                    <span>پیش‌نیازهای انجام تسک ({(item.prerequisites ?? []).length})</span>
-                  </h3>
-                  {(item.prerequisites ?? []).some((p) => p.fromCodeReview) && (
-                    <span className="text-[11px] font-medium sem-text-violet">
-                      شامل وابستگی از کد ریویو
-                    </span>
-                  )}
-                </div>
+                {(() => {
+                  const prereqCounts = getItemPrerequisiteCounts(item);
+                  const breakdownText = formatPrerequisiteBreakdown(prereqCounts);
+                  return (
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h3 className="text-xs font-semibold text-[var(--text-muted)] inline-flex items-center gap-1.5">
+                        <ListChecks className="w-3.5 h-3.5" />
+                        <span className="tabular-nums">
+                          پیش‌نیازهای انجام تسک ({prereqCounts.total})
+                        </span>
+                        {prereqCounts.total > 0 && breakdownText && (
+                          <span className="font-normal text-[11px] text-[var(--text-faint)]">
+                            · {breakdownText}
+                          </span>
+                        )}
+                      </h3>
+                      {(item.prerequisites ?? []).some((p) => p.fromCodeReview) && (
+                        <span className="text-[11px] font-medium sem-text-violet">
+                          شامل وابستگی از کد ریویو
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {(item.prerequisites ?? []).length === 0 ? (
                   <p className="text-xs text-[var(--text-muted)] leading-5">
@@ -629,12 +660,17 @@ export function ItemDetailDrawer({
                     {(item.prerequisites ?? []).map((prereq) => {
                       const isDone = prereq.status === 'done';
                       const isOpen = prereq.status === 'open';
-                      const showRepo =
-                        prereq.refRepoName &&
-                        prereq.refRepoName.toLowerCase() !== item.repoName.toLowerCase();
                       const refLabel =
                         prereq.refNumber != null
-                          ? `${showRepo ? `${prereq.refRepoName}` : ''}${prereq.refType === 'pull_request' ? 'PR #' : '#'}${prereq.refNumber}`
+                          ? formatRepoRef(
+                              prereq.refRepoName,
+                              item.repoName,
+                              prereq.refNumber,
+                              prereq.refType === 'pull_request' ? 'pull_request' : 'issue',
+                              undefined,
+                              prereq.refOwner,
+                              item.repoOwner,
+                            )
                           : null;
 
                       return (
@@ -678,8 +714,20 @@ export function ItemDetailDrawer({
                                           : 'text-[var(--text-muted)]'
                                     }
                                   >
-                                    {isDone ? 'انجام شده' : isOpen ? 'باز (پیش‌نیاز فعال)' : 'ثبت‌شده در متن'}
+                                    {isDone
+                                      ? 'انجام شده'
+                                      : isOpen
+                                        ? 'باز (پیش‌نیاز فعال)'
+                                        : 'وضعیت نامشخص'}
                                   </span>
+                                  {prereq.isCircular && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="sem-text-coral font-medium">
+                                        وابستگی چرخه‌ای
+                                      </span>
+                                    </>
+                                  )}
                                   <span aria-hidden="true">·</span>
                                   <span className={prereq.fromCodeReview ? 'sem-text-violet font-medium' : ''}>
                                     {formatPrerequisiteSource(prereq.source, prereq.sourcePrNumber)}
@@ -814,7 +862,15 @@ export function ItemDetailDrawer({
                               <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--text-primary)]">
                                 <GitPullRequest className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
                                 <bdi dir="ltr" className="font-mono text-xs text-[var(--text-muted)] tabular-nums shrink-0">
-                                  {formatRepoRef(pr.repoName, item.repoName, pr.number, 'pull_request')}
+                                  {formatRepoRef(
+                                    pr.repoName,
+                                    item.repoName,
+                                    pr.number,
+                                    'pull_request',
+                                    undefined,
+                                    pr.repoOwner,
+                                    item.repoOwner,
+                                  )}
                                 </bdi>
                                 <span className="truncate">{pr.title}</span>
                               </div>
